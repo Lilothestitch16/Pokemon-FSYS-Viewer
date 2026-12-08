@@ -1,0 +1,1045 @@
+// Interactive viewer / editor (GLFW + Dear ImGui) and the offscreen renderer.
+#include <glad/gl.h>
+#include <GLFW/glfw3.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cfloat>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <functional>
+#include <unordered_map>
+
+#include "app.h"
+#include "export/exporters.h"
+#include "formats/gxtexture.h"
+#include "imgui.h"
+#include "imgui_impl_glfw.h"
+#include "imgui_impl_opengl3.h"
+#include "render/renderer.h"
+#include "scene/document.h"
+#include "util/image_io.h"
+
+namespace fs = std::filesystem;
+
+namespace fv {
+
+namespace {
+
+constexpr float kPi = 3.14159265358979f;
+
+struct Camera {
+    float yaw = 30.f, pitch = 15.f, dist = 100.f, fov = 40.f;
+    Vec3 target;
+    Vec3 eye() const {
+        float y = yaw * kPi / 180.f, p = pitch * kPi / 180.f;
+        return target + Vec3(std::sin(y) * std::cos(p), std::sin(p), std::cos(y) * std::cos(p)) * dist;
+    }
+    Mat4 view() const { return Mat4::lookAt(eye(), target, {0, 1, 0}); }
+    Mat4 proj(float aspect) const { return Mat4::perspective(fov * kPi / 180.f, aspect, dist * 0.01f, dist * 20.f); }
+    void frame(const Model& m) {
+        Vec3 c = (m.bboxMin + m.bboxMax) * 0.5f;
+        float r = std::max(length(m.bboxMax - m.bboxMin) * 0.5f, 0.01f);
+        target = c;
+        dist = r / std::sin(fov * kPi / 360.f) * 1.05f;
+    }
+};
+
+enum class Sel { None, Entry, Container, Bone, Mesh, Material, Texture, Anim };
+
+const char* kDebugModes[] = {"Shaded", "Normals", "UV0", "Vertex colour", "Bone weights (selected bone)", "First TEV stage only"};
+
+// ------------------------------------------------------------ file dialog
+struct FileDialog {
+    bool open = false;
+    bool save = false;
+    std::string title, dir, name, filter, result;
+    int purpose = 0;
+    void show(const std::string& t, bool isSave, int purp, const std::string& startDir, const std::string& defName,
+              const std::string& filt) {
+        title = t; save = isSave; purpose = purp; filter = filt; name = defName;
+        dir = startDir.empty() ? fs::current_path().string() : startDir;
+        open = true;
+        ImGui::OpenPopup("##filedlg");
+    }
+    // returns true when a path was chosen
+    bool draw() {
+        bool chosen = false;
+        ImGui::SetNextWindowSize(ImVec2(640, 460), ImGuiCond_Appearing);
+        if (ImGui::BeginPopupModal("##filedlg", nullptr, ImGuiWindowFlags_NoTitleBar)) {
+            ImGui::TextUnformatted(title.c_str());
+            ImGui::Separator();
+            char buf[1024];
+            std::snprintf(buf, sizeof buf, "%s", dir.c_str());
+            ImGui::SetNextItemWidth(-60);
+            if (ImGui::InputText("##dir", buf, sizeof buf, ImGuiInputTextFlags_EnterReturnsTrue) && fs::is_directory(buf))
+                dir = buf;
+            ImGui::SameLine();
+            if (ImGui::Button("Up")) dir = fs::path(dir).parent_path().string();
+            ImGui::BeginChild("##list", ImVec2(0, -60), true);
+            std::error_code ec;
+            std::vector<fs::directory_entry> ents;
+            for (auto& e : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) ents.push_back(e);
+            std::sort(ents.begin(), ents.end(), [](auto& a, auto& b) {
+                if (a.is_directory() != b.is_directory()) return a.is_directory();
+                return a.path().filename().string() < b.path().filename().string();
+            });
+            for (auto& e : ents) {
+                std::string n = e.path().filename().string();
+                if (!n.empty() && n[0] == '.') continue;
+                bool isDir = e.is_directory(ec);
+                if (!isDir && !filter.empty()) {
+                    std::string ext = e.path().extension().string();
+                    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+                    if (filter.find(ext.empty() ? "<none>" : ext) == std::string::npos) continue;
+                }
+                std::string label = (isDir ? "[dir] " : "      ") + n;
+                if (ImGui::Selectable(label.c_str(), !isDir && n == name, ImGuiSelectableFlags_AllowDoubleClick)) {
+                    if (isDir) { if (ImGui::IsMouseDoubleClicked(0)) dir = e.path().string(); }
+                    else {
+                        name = n;
+                        if (ImGui::IsMouseDoubleClicked(0)) { result = e.path().string(); chosen = true; }
+                    }
+                }
+            }
+            ImGui::EndChild();
+            std::snprintf(buf, sizeof buf, "%s", name.c_str());
+            ImGui::SetNextItemWidth(-160);
+            if (ImGui::InputText("##name", buf, sizeof buf)) name = buf;
+            ImGui::SameLine();
+            if (ImGui::Button(save ? "Save" : "Open", ImVec2(70, 0)) && !name.empty()) {
+                fs::path p(name);
+                result = p.is_absolute() ? p.string() : (fs::path(dir) / p).string();
+                chosen = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel", ImVec2(70, 0))) { open = false; ImGui::CloseCurrentPopup(); }
+            if (chosen) { open = false; ImGui::CloseCurrentPopup(); }
+            ImGui::EndPopup();
+        }
+        return chosen;
+    }
+};
+
+enum DialogPurpose { DP_OPEN = 1, DP_SAVEAS, DP_GLTF, DP_OBJ, DP_TEXDIR, DP_IMPORT_TEX, DP_EXPORT_TEX, DP_EXPORT_RAW, DP_IMPORT_RAW };
+
+struct App {
+    GLFWwindow* win = nullptr;
+    Renderer R;
+    std::unique_ptr<Document> doc;
+    int entry = -1;
+    ViewSettings vs;
+    Camera cam;
+    Pose pose;
+    int anim = -1;
+    float frame = 0;
+    bool playing = true, loop = true;
+    float speed = 1.f;
+    Sel sel = Sel::None;
+    int selIdx = -1, selSub = -1;
+    int selCurveTrack = -1, selCurve = -1;
+    struct Snap { int entry; Bytes data; };
+    std::vector<Snap> undo, redo;
+    std::string status;
+    FileDialog dlg;
+    std::string pendingDrop;
+    float texZoom = 1.f;
+    bool keepPalette = false;
+    // Edits are queued and applied after the UI pass: applying one re-parses
+    // the model, which would invalidate references held by the widgets.
+    std::vector<std::function<void()>> pending;
+    bool pendingTextures = false;
+    bool undoPushed = false;
+    void queue(std::function<void()> fn, bool textures = false) {
+        pending.push_back(std::move(fn));
+        pendingTextures |= textures;
+    }
+    void applyPending() {
+        if (pending.empty()) return;
+        auto list = std::move(pending);
+        pending.clear();
+        for (auto& fn : list) {
+            try { fn(); } catch (const std::exception& e) { setStatus(std::string("Edit failed: ") + e.what()); }
+        }
+        refreshAfterEdit(pendingTextures);
+        pendingTextures = false;
+    }
+    bool showDemo = false, showHelp = false;
+    // viewport rect (pixels)
+    float vpX = 0, vpY = 0, vpW = 1, vpH = 1;
+
+    Model* model() { return doc && entry >= 0 && doc->models[entry].model ? doc->models[entry].model.get() : nullptr; }
+
+    void setStatus(const std::string& s) { status = s; }
+
+    void load(const std::string& path) {
+        try {
+            auto d = Document::open(path);
+            doc = std::move(d);
+            entry = -1;
+            for (size_t i = 0; i < doc->models.size(); ++i)
+                if (doc->models[i].model) { entry = int(i); break; }
+            undo.clear(); redo.clear();
+            selectEntry(entry, true);
+            setStatus("Opened " + path + " (" + gameName(doc->game) + ")");
+            glfwSetWindowTitle(win, ("fsysview - " + fs::path(path).filename().string()).c_str());
+        } catch (const std::exception& e) {
+            setStatus(std::string("Open failed: ") + e.what());
+        }
+    }
+
+    void selectEntry(int e, bool reframe) {
+        entry = e;
+        sel = Sel::Entry; selIdx = e; selSub = -1;
+        Model* m = model();
+        R.setModel(m);
+        vs.meshVisible.assign(m ? m->meshes.size() : 0, 1);
+        vs.morphOverride.assign(m ? m->meshes.size() : 0, -1.f);
+        vs.selectedBone = vs.selectedMesh = vs.selectedMaterial = -1;
+        anim = m && !m->anims.empty() ? 0 : -1;
+        frame = 0;
+        if (m && reframe) cam.frame(*m);
+    }
+
+    void refreshAfterEdit(bool textures) {
+        Model* m = model();
+        R.setModel(m, textures);
+        if (m) {
+            vs.meshVisible.resize(m->meshes.size(), 1);
+            vs.morphOverride.resize(m->meshes.size(), -1.f);
+            if (anim >= int(m->anims.size())) anim = int(m->anims.size()) - 1;
+        }
+    }
+
+    void pushUndo() {
+        if (!doc || entry < 0) return;
+        undo.push_back({entry, doc->entryData(entry)});
+        if (undo.size() > 48) undo.erase(undo.begin());
+        redo.clear();
+    }
+    void doUndo(bool isRedo) {
+        auto& from = isRedo ? redo : undo;
+        auto& to = isRedo ? undo : redo;
+        if (from.empty() || !doc) return;
+        Snap s = std::move(from.back());
+        from.pop_back();
+        to.push_back({s.entry, doc->entryData(s.entry)});
+        doc->replaceEntry(s.entry, s.data);
+        if (s.entry != entry) selectEntry(s.entry, false);
+        refreshAfterEdit(true);
+        setStatus(isRedo ? "Redo" : "Undo");
+    }
+
+    void saveTo(const std::string& path) {
+        try {
+            doc->save(path);
+            doc->path = path;
+            setStatus("Saved " + path);
+        } catch (const std::exception& e) {
+            setStatus(std::string("Save failed: ") + e.what());
+        }
+    }
+
+    // ---------------------------------------------------------- fields
+    bool drawFields(const Fields& fields, bool textures = false) {
+        if (!doc || entry < 0) return false;
+        bool changed = false;
+        for (size_t i = 0; i < fields.size(); ++i) {
+            const Field& f = fields[i];
+            ImGui::PushID(int(f.offset * 31 + i));
+            ImGui::SetNextItemWidth(-140);
+            bool commit = false;
+            double nv = 0;
+            if (f.readOnly) ImGui::BeginDisabled();
+            switch (f.type) {
+                case FieldType::RGBA8: case FieldType::RGB8: {
+                    float c[4];
+                    doc->readColor(entry, f, c);
+                    bool ch = f.type == FieldType::RGB8 ? ImGui::ColorEdit3(f.label.c_str(), c) : ImGui::ColorEdit4(f.label.c_str(), c, ImGuiColorEditFlags_AlphaBar);
+                    if (ImGui::IsItemActivated()) pushUndo();
+                    if (ch) {
+                        Field fc = f;
+                        std::array<float, 4> cc{c[0], c[1], c[2], c[3]};
+                        int e = entry;
+                        queue([this, fc, cc, e] { doc->writeColor(e, fc, cc.data()); }, textures);
+                        changed = true;
+                    }
+                    break;
+                }
+                case FieldType::F32: {
+                    float v = float(doc->readField(entry, f));
+                    if (ImGui::DragFloat(f.label.c_str(), &v, std::max(0.001f, std::fabs(v) * 0.005f), 0, 0, "%.5g")) { commit = true; nv = v; }
+                    if (ImGui::IsItemActivated()) pushUndo();
+                    break;
+                }
+                case FieldType::Angle: {
+                    float v = float(doc->readField(entry, f)) * 180.f / kPi;
+                    if (ImGui::DragFloat(f.label.c_str(), &v, 0.5f, 0, 0, "%.3f deg")) { commit = true; nv = v * kPi / 180.f; }
+                    if (ImGui::IsItemActivated()) pushUndo();
+                    break;
+                }
+                default: {
+                    uint32_t v = uint32_t(doc->readField(entry, f));
+                    bool hex = f.type == FieldType::Hex32 || f.type == FieldType::Hex16;
+                    ImGuiDataType dt = ImGuiDataType_U32;
+                    if (ImGui::InputScalar(f.label.c_str(), dt, &v, nullptr, nullptr, hex ? "%08X" : "%u",
+                                           hex ? ImGuiInputTextFlags_CharsHexadecimal : 0)) {}
+                    if (ImGui::IsItemDeactivatedAfterEdit()) { pushUndo(); commit = true; nv = v; }
+                    break;
+                }
+            }
+            if (f.readOnly) ImGui::EndDisabled();
+            if (!f.tip.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", f.tip.c_str());
+            if (commit) {
+                Field fc = f;
+                int e = entry;
+                queue([this, fc, nv, e] { doc->writeField(e, fc, nv); }, textures);
+                changed = true;
+            }
+            ImGui::PopID();
+        }
+        return changed;
+    }
+
+    // ------------------------------------------------------------ panels
+    void menu() {
+        if (!ImGui::BeginMainMenuBar()) return;
+        if (ImGui::BeginMenu("File")) {
+            if (ImGui::MenuItem("Open...", "Ctrl+O")) dlg.show("Open FSYS / PKX / DAT / SDR", false, DP_OPEN, doc ? fs::path(doc->path).parent_path().string() : "", "", ".fsys .pkx .dat .sdr .bin <none>");
+            bool has = doc != nullptr;
+            if (ImGui::MenuItem("Save", "Ctrl+S", false, has)) saveTo(doc->path);
+            if (ImGui::MenuItem("Save as...", nullptr, false, has))
+                dlg.show("Save archive as", true, DP_SAVEAS, fs::path(doc->path).parent_path().string(), fs::path(doc->path).filename().string(), "");
+            ImGui::Separator();
+            bool hm = model() != nullptr;
+            if (ImGui::MenuItem("Export glTF (.glb)...", nullptr, false, hm))
+                dlg.show("Export glTF binary", true, DP_GLTF, fs::path(doc->path).parent_path().string(), model()->name + ".glb", ".glb");
+            if (ImGui::MenuItem("Export OBJ (current pose)...", nullptr, false, hm))
+                dlg.show("Export Wavefront OBJ", true, DP_OBJ, fs::path(doc->path).parent_path().string(), model()->name + ".obj", ".obj");
+            if (ImGui::MenuItem("Export all textures...", nullptr, false, hm))
+                dlg.show("Export textures into folder (type a folder name)", true, DP_TEXDIR, fs::path(doc->path).parent_path().string(), model()->name + "_textures", "");
+            ImGui::Separator();
+            if (ImGui::MenuItem("Quit")) glfwSetWindowShouldClose(win, 1);
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Edit")) {
+            if (ImGui::MenuItem("Undo", "Ctrl+Z", false, !undo.empty())) queue([this] { doUndo(false); }, true);
+            if (ImGui::MenuItem("Redo", "Ctrl+Y", false, !redo.empty())) queue([this] { doUndo(true); }, true);
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("View")) {
+            ImGui::MenuItem("Textures", "T", &vs.textures);
+            ImGui::MenuItem("Lighting", "L", &vs.lighting);
+            ImGui::MenuItem("Vertex colours", nullptr, &vs.vertexColors);
+            ImGui::MenuItem("Wireframe", "W", &vs.wireframe);
+            ImGui::MenuItem("Skeleton", "K", &vs.skeleton);
+            ImGui::MenuItem("Grid", "G", &vs.grid);
+            ImGui::MenuItem("Bounding box", nullptr, &vs.bounds);
+            ImGui::MenuItem("Backface culling", nullptr, &vs.cull);
+            ImGui::MenuItem("Show hidden joints' meshes", nullptr, &vs.showHidden);
+            ImGui::MenuItem("Shiny filter preview (XD)", "H", &vs.shiny);
+            if (ImGui::BeginMenu("Debug shading")) {
+                for (int i = 0; i < 6; ++i)
+                    if (ImGui::MenuItem(kDebugModes[i], nullptr, vs.debugMode == i)) vs.debugMode = i;
+                ImGui::EndMenu();
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Frame model", "F") && model()) cam.frame(*model());
+            ImGui::SliderFloat("Light yaw", &vs.lightYaw, -180, 180);
+            ImGui::SliderFloat("Light pitch", &vs.lightPitch, -89, 89);
+            ImGui::SliderFloat("Ambient", &vs.ambient, 0, 1.5f);
+            ImGui::SliderFloat("Diffuse", &vs.diffuse, 0, 1.5f);
+            ImGui::ColorEdit3("Background", vs.bg);
+            ImGui::SliderFloat("FOV", &cam.fov, 10, 90);
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Help")) {
+            ImGui::MenuItem("Controls", nullptr, &showHelp);
+            ImGui::MenuItem("ImGui demo", nullptr, &showDemo);
+            ImGui::EndMenu();
+        }
+        if (doc && doc->dirty) { ImGui::SameLine(ImGui::GetWindowWidth() - 120); ImGui::TextColored(ImVec4(1, .7f, .2f, 1), "unsaved"); }
+        ImGui::EndMainMenuBar();
+    }
+
+    void scenePanel(float x, float y, float w, float h) {
+        ImGui::SetNextWindowPos(ImVec2(x, y));
+        ImGui::SetNextWindowSize(ImVec2(w, h));
+        ImGui::Begin("Scene", nullptr, ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse);
+        if (!doc) {
+            ImGui::TextWrapped("Open an FSYS archive (File > Open, Ctrl+O) or drop one onto the window.");
+            ImGui::End();
+            return;
+        }
+        ImGui::TextWrapped("%s", fs::path(doc->path).filename().string().c_str());
+        ImGui::TextDisabled("%s", gameName(doc->game));
+        ImGui::Separator();
+        if (ImGui::TreeNodeEx("Archive entries", ImGuiTreeNodeFlags_DefaultOpen)) {
+            for (size_t i = 0; i < doc->fsys.entries.size(); ++i) {
+                auto& e = doc->fsys.entries[i];
+                std::string label = "[" + std::to_string(i) + "] " + e.name + "  (" + doc->entryLabel(int(i)) + ")";
+                if (doc->game == Game::PBR && doc->fsys.entries.size() == 2) label += i == 0 ? "  normal" : "  shiny";
+                if (e.modified) label += " *";
+                if (ImGui::Selectable(label.c_str(), int(i) == entry)) {
+                    if (int(i) != entry) selectEntry(int(i), true);
+                    sel = Sel::Entry; selIdx = int(i);
+                }
+            }
+            ImGui::TreePop();
+        }
+        Model* m = model();
+        if (!m) { ImGui::End(); return; }
+        auto leaf = [&](const std::string& label, Sel s, int idx) {
+            bool selected = sel == s && selIdx == idx;
+            if (ImGui::Selectable(label.c_str(), selected)) { sel = s; selIdx = idx; selSub = -1; selCurveTrack = selCurve = -1; }
+        };
+        if (!m->extraFields.empty() && ImGui::TreeNode("Container", "Container (%s)", m->container.c_str())) {
+            for (size_t i = 0; i < m->extraFields.size(); ++i) leaf(m->extraFields[i].first, Sel::Container, int(i));
+            ImGui::TreePop();
+        }
+        if (ImGui::TreeNode("Bones", "Bones (%zu)", m->bones.size())) {
+            std::function<void(int)> node = [&](int b) {
+                const Bone& bn = m->bones[b];
+                ImGuiTreeNodeFlags fl = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAvailWidth;
+                if (bn.children.empty()) fl |= ImGuiTreeNodeFlags_Leaf;
+                if (sel == Sel::Bone && selIdx == b) fl |= ImGuiTreeNodeFlags_Selected;
+                bool open = ImGui::TreeNodeEx((void*)(intptr_t)(b + 1), fl, "%d %s%s", b, bn.name.c_str(), bn.hidden ? " (hidden)" : "");
+                if (ImGui::IsItemClicked()) { sel = Sel::Bone; selIdx = b; vs.selectedBone = b; }
+                if (open) {
+                    for (int c : bn.children) node(c);
+                    ImGui::TreePop();
+                }
+            };
+            for (size_t b = 0; b < m->bones.size(); ++b)
+                if (m->bones[b].parent < 0) node(int(b));
+            ImGui::TreePop();
+        }
+        if (ImGui::TreeNode("Meshes", "Meshes (%zu)", m->meshes.size())) {
+            for (size_t i = 0; i < m->meshes.size(); ++i) {
+                ImGui::PushID(int(i));
+                bool v = vs.meshVisible[i];
+                if (ImGui::Checkbox("##vis", &v)) vs.meshVisible[i] = v;
+                ImGui::SameLine();
+                const Mesh& me = m->meshes[i];
+                std::string l = me.name + (me.morphs.empty() ? "" : "  [morph]");
+                bool s = sel == Sel::Mesh && selIdx == int(i);
+                if (ImGui::Selectable(l.c_str(), s)) { sel = Sel::Mesh; selIdx = int(i); vs.selectedMesh = int(i); vs.selectedMaterial = -1; }
+                ImGui::PopID();
+            }
+            ImGui::TreePop();
+        }
+        if (ImGui::TreeNode("Materials", "Materials (%zu)", m->materials.size())) {
+            for (size_t i = 0; i < m->materials.size(); ++i)
+                if (ImGui::Selectable(m->materials[i].name.c_str(), sel == Sel::Material && selIdx == int(i))) {
+                    sel = Sel::Material; selIdx = int(i); vs.selectedMaterial = int(i); vs.selectedMesh = -1;
+                }
+            ImGui::TreePop();
+        }
+        if (ImGui::TreeNode("Textures", "Textures (%zu)", m->images.size())) {
+            for (size_t i = 0; i < m->images.size(); ++i) {
+                GLuint t = R.imageTexture(int(i));
+                ImGui::Image((ImTextureID)(intptr_t)t, ImVec2(20, 20));
+                ImGui::SameLine();
+                const Image& im = m->images[i];
+                std::string l = im.name + "  " + std::to_string(im.width) + "x" + std::to_string(im.height);
+                if (ImGui::Selectable(l.c_str(), sel == Sel::Texture && selIdx == int(i))) { sel = Sel::Texture; selIdx = int(i); }
+            }
+            ImGui::TreePop();
+        }
+        if (ImGui::TreeNode("Animations", "Animations (%zu)", m->anims.size())) {
+            for (size_t i = 0; i < m->anims.size(); ++i) {
+                char l[160];
+                std::snprintf(l, sizeof l, "%s  (%.0f f)", m->anims[i].name.c_str(), m->anims[i].frameCount);
+                if (ImGui::Selectable(l, sel == Sel::Anim && selIdx == int(i))) {
+                    sel = Sel::Anim; selIdx = int(i); anim = int(i); frame = 0; selCurveTrack = selCurve = -1;
+                }
+            }
+            ImGui::TreePop();
+        }
+        ImGui::End();
+    }
+
+    void inspectEntry(Model* m) {
+        auto& e = doc->fsys.entries[entry];
+        ImGui::Text("Entry %d: %s", entry, e.name.c_str());
+        ImGui::Text("id 0x%04X  type 0x%02X (%s)", e.id, e.type, fsysTypeName(e.type, doc->game));
+        ImGui::Text("%zu bytes %s", e.data.size(), e.compressed ? "(LZSS compressed in archive)" : "");
+        if (ImGui::Button("Export raw entry...")) dlg.show("Export decompressed entry", true, DP_EXPORT_RAW, fs::path(doc->path).parent_path().string(), e.name + ".bin", "");
+        ImGui::SameLine();
+        if (ImGui::Button("Replace raw entry...")) dlg.show("Replace entry with file", false, DP_IMPORT_RAW, fs::path(doc->path).parent_path().string(), "", "");
+        if (!doc->models[entry].error.empty()) ImGui::TextColored(ImVec4(1, .4f, .4f, 1), "Parse error: %s", doc->models[entry].error.c_str());
+        if (!m) return;
+        ImGui::Separator();
+        ImGui::TextUnformatted(describeModel(*m, false).c_str());
+        if (!m->notes.empty() && ImGui::TreeNode("Loader notes")) {
+            for (auto& n : m->notes) ImGui::BulletText("%s", n.c_str());
+            ImGui::TreePop();
+        }
+    }
+
+    void inspectBone(Model* m) {
+        const Bone& b = m->bones[selIdx];
+        ImGui::Text("Bone %d: %s", selIdx, b.name.c_str());
+        static const char* kinds[] = {"HSD joint", "SDR null", "SDR joint", "SDR mesh node", "SDR other"};
+        ImGui::Text("%s  parent %d  children %zu", kinds[int(b.kind)], b.parent, b.children.size());
+        ImGui::Text("Source offset 0x%zX", b.srcOffset);
+        ImGui::Separator();
+        ImGui::TextDisabled("Rest pose (edits are written to the file)");
+        drawFields(b.fields);
+        if (selIdx < int(pose.world.size())) {
+            Vec3 t = pose.world[selIdx].translation();
+            ImGui::Text("World position (current frame): %.3f %.3f %.3f", t.x, t.y, t.z);
+        }
+        if (b.hasJointOrient) ImGui::Text("Joint orient: %.2f %.2f %.2f deg", b.jointOrient.x * 180 / kPi, b.jointOrient.y * 180 / kPi, b.jointOrient.z * 180 / kPi);
+        if (b.hasInvBind && ImGui::TreeNode("Inverse bind matrix")) {
+            for (int r = 0; r < 3; ++r) ImGui::Text("%8.4f %8.4f %8.4f %8.4f", b.invBind.at(r, 0), b.invBind.at(r, 1), b.invBind.at(r, 2), b.invBind.at(r, 3));
+            ImGui::TreePop();
+        }
+        int infl = 0;
+        for (auto& me : m->meshes) for (auto& v : me.verts) for (int k = 0; k < v.nInf; ++k) if (v.bone[k] == selIdx) ++infl;
+        ImGui::Text("Influences %d vertices", infl);
+        if (ImGui::Button("Show weights")) { vs.debugMode = 4; vs.selectedBone = selIdx; }
+        ImGui::SameLine();
+        if (ImGui::Button("Shaded")) vs.debugMode = 0;
+    }
+
+    void inspectMesh(Model* m) {
+        const Mesh& me = m->meshes[selIdx];
+        ImGui::Text("%s", me.name.c_str());
+        ImGui::Text("%zu vertices, %zu triangles", me.verts.size(), me.indices.size() / 3);
+        ImGui::TextWrapped("Vertex format: %s", me.attribs.c_str());
+        int rigid = 0;
+        for (auto& v : me.verts) rigid += v.rigid;
+        ImGui::Text("Skinning: %d rigid, %zu weighted vertices", rigid, me.verts.size() - rigid);
+        ImGui::Text("Owner bone %d%s   cull %s", me.ownerBone, me.ownerBone >= 0 ? (" " + m->bones[me.ownerBone].name).c_str() : "",
+                    me.cull == 0 ? "none" : me.cull == 1 ? "back" : me.cull == 2 ? "front" : "all");
+        if (me.material >= 0) {
+            if (ImGui::Button(("Material: " + m->materials[me.material].name).c_str())) { sel = Sel::Material; selIdx = me.material; return; }
+        }
+        bool v = vs.meshVisible[selIdx];
+        if (ImGui::Checkbox("Visible", &v)) vs.meshVisible[selIdx] = v;
+        if (!me.morphs.empty()) {
+            ImGui::SeparatorText("Morph targets (shape set)");
+            float& o = vs.morphOverride[selIdx];
+            bool ov = o >= 0;
+            if (ImGui::Checkbox("Override animation", &ov)) o = ov ? 0.f : -1.f;
+            if (ov) ImGui::SliderFloat("Blend", &o, 0, float(me.morphs.size() - 1));
+            else if (selIdx < int(pose.morph.size())) ImGui::Text("Animated blend: %.3f", pose.morph[selIdx]);
+            for (auto& t : me.morphs) ImGui::BulletText("%s", t.name.c_str());
+        }
+        ImGui::Separator();
+        drawFields(me.fields);
+    }
+
+    void shaderSection(int material) {
+        const Renderer::MatShader* sh = R.shader(material);
+        if (!sh) return;
+        ImGui::SeparatorText("Shader (decompiled)");
+        ImGui::TextWrapped("%s: %zu TEV stages, %zu texture coordinate generators, %zu constants",
+                           sh->prog.engine.c_str(), sh->prog.order.size(), sh->prog.texgens.size(), sh->prog.consts.size());
+        if (!sh->log.empty()) ImGui::TextColored(ImVec4(1, .4f, .4f, 1), "GLSL compile log: %s", sh->log.c_str());
+        static int tab = 0;
+        if (ImGui::BeginTabBar("##shadertabs")) {
+            if (ImGui::BeginTabItem("TEV stages")) { tab = 0; ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("GLSL")) { tab = 1; ImGui::EndTabItem(); }
+            ImGui::EndTabBar();
+        }
+        const std::string& text = tab == 0 ? sh->listing : sh->glsl;
+        if (ImGui::SmallButton("Copy")) ImGui::SetClipboardText(text.c_str());
+        ImGui::SameLine();
+        ImGui::TextDisabled("updates live when material values change");
+        ImGui::BeginChild("##shadertext", ImVec2(0, 320), true, ImGuiWindowFlags_HorizontalScrollbar);
+        ImGui::TextUnformatted(text.c_str(), text.c_str() + text.size());
+        ImGui::EndChild();
+    }
+
+    static const char* colorOpName(int o) {
+        static const char* n[] = {"none", "alpha mask", "rgb mask", "blend", "modulate", "replace", "pass", "add", "sub"};
+        return o >= 0 && o < 9 ? n[o] : "?";
+    }
+    static const char* coordName(int c) {
+        static const char* n[] = {"UV", "reflection", "highlight", "shadow", "toon", "gradation"};
+        return c >= 0 && c < 6 ? n[c] : "?";
+    }
+
+    void inspectMaterial(Model* m) {
+        const Material& mt = m->materials[selIdx];
+        ImGui::Text("%s", mt.name.c_str());
+        ImGui::Text("Offset 0x%zX", mt.srcOffset);
+        if (m->game != Game::PBR) {
+            ImGui::SeparatorText("Render mode");
+            static const char* bits[] = {"constant", "vertex", "diffuse", "specular", "tex0", "tex1", "tex2", "tex3"};
+            ImGui::TextWrapped("Flags 0x%08X:", mt.renderFlags);
+            for (int i = 0; i < 8; ++i)
+                if (mt.renderFlags & (1u << i)) { ImGui::SameLine(); ImGui::TextDisabled("%s", bits[i]); }
+            int am = (mt.renderFlags >> 13) & 3;
+            ImGui::Text("Alpha source: %s%s%s", am == 0 ? "compat" : am == 1 ? "material" : am == 2 ? "vertex" : "both",
+                        mt.xlu ? "   XLU (translucent)" : "", mt.zUpdate ? "" : "   no z-update");
+        }
+        ImGui::SeparatorText("Material values");
+        drawFields(mt.fields);
+        shaderSection(selIdx);
+        ImGui::SeparatorText("Texture layers / shader stages");
+        for (size_t l = 0; l < mt.layers.size(); ++l) {
+            const TexLayer& L = mt.layers[l];
+            ImGui::PushID(int(l));
+            if (ImGui::TreeNodeEx("layer", ImGuiTreeNodeFlags_DefaultOpen, "%s", L.name.c_str())) {
+                if (L.image >= 0) {
+                    ImGui::Image((ImTextureID)(intptr_t)R.imageTexture(L.image), ImVec2(64, 64));
+                    ImGui::SameLine();
+                    ImGui::BeginGroup();
+                    ImGui::Text("%s", m->images[L.image].name.c_str());
+                    ImGui::Text("coords %s  uv%d  wrap %d/%d", coordName(L.coordType), L.uvSet, L.wrapS, L.wrapT);
+                    ImGui::Text("colormap %s, alphamap %d, blend %.2f", colorOpName(L.colorOp), L.alphaOp, L.blend);
+                    ImGui::Text("lightmap:%s%s%s%s%s", L.lmDiffuse ? " diffuse" : "", L.lmSpecular ? " specular" : "",
+                                L.lmAmbient ? " ambient" : "", L.lmExt ? " ext" : "", L.bump ? " bump" : "");
+                    if (ImGui::SmallButton("Open texture")) { sel = Sel::Texture; selIdx = L.image; }
+                    ImGui::EndGroup();
+                }
+                if (L.hasTev) ImGui::TextDisabled("TEV stage active 0x%08X (colour %s, alpha %s)", L.tev.active,
+                                                  (L.tev.active & (1u << 30)) ? "on" : "off", (L.tev.active & (1u << 31)) ? "on" : "off");
+                drawFields(L.fields);
+                ImGui::TreePop();
+            }
+            ImGui::PopID();
+            if (sel != Sel::Material) return;
+        }
+    }
+
+    void inspectTexture(Model* m) {
+        const Image& im = m->images[selIdx];
+        ImGui::Text("%s", im.name.c_str());
+        ImGui::Text("%dx%d  %s%s%s  mips %d", im.width, im.height, gx::texFmtName(im.format),
+                    gx::isPaletted(im.format) ? "  palette " : "", gx::isPaletted(im.format) && im.palFormat >= 0 ? gx::tlutFmtName(im.palFormat) : "",
+                    im.mipLevels);
+        ImGui::Text("Data @0x%zX (%zu bytes)", im.dataOffset, im.dataCapacity);
+        if (ImGui::Button("Export PNG...")) dlg.show("Export texture", true, DP_EXPORT_TEX, fs::path(doc->path).parent_path().string(), im.name + ".png", ".png");
+        ImGui::SameLine();
+        if (ImGui::Button("Replace from image...")) dlg.show("Replace texture (PNG/TGA/BMP/JPG)", false, DP_IMPORT_TEX, fs::path(doc->path).parent_path().string(), "", ".png .tga .bmp .jpg .jpeg");
+        if (gx::isPaletted(im.format)) ImGui::Checkbox("Keep existing palette on replace", &keepPalette);
+        ImGui::SliderFloat("Zoom", &texZoom, 0.25f, 8.f, "%.2fx", ImGuiSliderFlags_Logarithmic);
+        // users of this texture
+        ImGui::TextDisabled("Used by:");
+        for (size_t i = 0; i < m->materials.size(); ++i)
+            for (auto& L : m->materials[i].layers)
+                if (L.image == selIdx) { ImGui::SameLine(); if (ImGui::SmallButton(m->materials[i].name.c_str())) { sel = Sel::Material; selIdx = int(i); return; } break; }
+        drawFields(im.fields, true);
+        ImGui::BeginChild("##img", ImVec2(0, 0), true, ImGuiWindowFlags_HorizontalScrollbar);
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        ImVec2 sz(im.width * texZoom, im.height * texZoom);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        float cs = 8;
+        for (float y = 0; y < sz.y; y += cs)
+            for (float x = 0; x < sz.x; x += cs)
+                dl->AddRectFilled(ImVec2(p.x + x, p.y + y), ImVec2(p.x + std::min(x + cs, sz.x), p.y + std::min(y + cs, sz.y)),
+                                  ((int(x / cs) + int(y / cs)) & 1) ? IM_COL32(90, 90, 90, 255) : IM_COL32(60, 60, 60, 255));
+        ImGui::Image((ImTextureID)(intptr_t)R.imageTexture(selIdx), sz);
+        ImGui::EndChild();
+    }
+
+    void inspectAnim(Model* m) {
+        Animation& a = m->anims[selIdx];
+        ImGui::Text("%s", a.name.c_str());
+        ImGui::Text("%.1f frames @ %.0f fps, %zu bone tracks, %zu material, %zu texture, %zu morph tracks", a.frameCount, a.fps,
+                    a.bones.size(), a.mats.size(), a.texs.size(), a.morphs.size());
+        drawFields(a.fields);
+        ImGui::SeparatorText("Curves");
+        // gather curves: bone tracks then others
+        struct Ref { std::string label; const Curve* c; };
+        std::vector<Ref> refs;
+        for (auto& t : a.bones)
+            for (auto& c : t.curves) refs.push_back({c.desc.empty() ? m->bones[t.bone].name + "." + channelName(c.channel) : c.desc, &c});
+        for (auto& t : a.mats) for (auto& [ch, c] : t.curves) refs.push_back({c.desc, &c});
+        for (auto& t : a.texs) for (auto& [ch, c] : t.curves) refs.push_back({c.desc + (ch == TC_TIMG ? " (image swap)" : ""), &c});
+        for (auto& t : a.morphs) refs.push_back({t.blend.desc, &t.blend});
+        static char filter[64] = "";
+        ImGui::InputTextWithHint("##filter", "filter curves", filter, sizeof filter);
+        ImGui::BeginChild("##curves", ImVec2(0, 150), true);
+        for (size_t i = 0; i < refs.size(); ++i) {
+            if (filter[0] && refs[i].label.find(filter) == std::string::npos) continue;
+            char l[200];
+            std::snprintf(l, sizeof l, "%s  (%zu keys)##%zu", refs[i].label.c_str(), refs[i].c->keys.size(), i);
+            if (ImGui::Selectable(l, selCurve == int(i))) selCurve = int(i);
+        }
+        ImGui::EndChild();
+        if (selCurve < 0 || selCurve >= int(refs.size())) return;
+        const Curve& c = *refs[selCurve].c;
+        float len = std::max(a.frameCount, c.endFrame());
+        std::vector<float> samples(200);
+        float mn = FLT_MAX, mx = -FLT_MAX;
+        for (int i = 0; i < 200; ++i) {
+            samples[i] = c.evaluate(len * i / 199.f);
+            mn = std::min(mn, samples[i]); mx = std::max(mx, samples[i]);
+        }
+        if (mx - mn < 1e-4f) { mn -= 0.5f; mx += 0.5f; }
+        ImVec2 gp = ImGui::GetCursorScreenPos();
+        float gw = ImGui::GetContentRegionAvail().x;
+        ImGui::PlotLines("##plot", samples.data(), 200, 0, nullptr, mn, mx, ImVec2(gw, 110));
+        float px = gp.x + gw * (len > 0 ? std::clamp(frame / len, 0.f, 1.f) : 0);
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(px, gp.y), ImVec2(px, gp.y + 110), IM_COL32(255, 160, 40, 255));
+        ImGui::Text("value at frame %.1f: %.5g   range [%.4g, %.4g]", frame, c.evaluate(frame), mn, mx);
+        static const char* hsdOps[] = {"none", "constant", "linear", "spline0", "spline", "slope", "key"};
+        static const char* sdrOps[] = {"constant", "linear", "hermite"};
+        if (ImGui::BeginTable("##keys", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Borders, ImVec2(0, 220))) {
+            ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, 30);
+            ImGui::TableSetupColumn("frame", ImGuiTableColumnFlags_WidthFixed, 60);
+            ImGui::TableSetupColumn("interp");
+            ImGui::TableSetupColumn("value");
+            ImGui::TableSetupColumn("tangent");
+            ImGui::TableHeadersRow();
+            for (size_t k = 0; k < c.keys.size(); ++k) {
+                const Key& key = c.keys[k];
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn(); ImGui::Text("%zu", k);
+                ImGui::TableNextColumn();
+                if (ImGui::Selectable((std::to_string(int(key.frame + c.startFrame)) + "##f" + std::to_string(k)).c_str())) frame = key.frame + c.startFrame;
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(c.kind == CurveKind::HsdFobj ? (key.op >= 0 && key.op < 7 ? hsdOps[key.op] : "?") : sdrOps[std::clamp(key.op, 0, 2)]);
+                ImGui::TableNextColumn();
+                bool editable = k < c.valueOffsets.size() && c.valueOffsets[k] != SIZE_MAX;
+                if (editable) {
+                    float v = key.value;
+                    ImGui::SetNextItemWidth(-1);
+                    ImGui::PushID(int(k));
+                    ImGui::InputFloat("##v", &v, 0, 0, "%.5g");
+                    if (ImGui::IsItemDeactivatedAfterEdit()) {
+                        pushUndo();
+                        Curve copy = c;
+                        int e = entry;
+                        queue([this, copy, k, v, e] {
+                            if (!doc->setKeyValue(e, copy, k, v)) setStatus("This key's value cannot be written");
+                        });
+                    }
+                    ImGui::PopID();
+                } else {
+                    ImGui::TextDisabled("-");
+                }
+                ImGui::TableNextColumn(); ImGui::Text("%.4g / %.4g", key.tanIn, key.tanOut);
+            }
+            ImGui::EndTable();
+        }
+        ImGui::TextDisabled("Values are re-encoded in the key's original precision.");
+    }
+
+    void inspector(float x, float y, float w, float h) {
+        ImGui::SetNextWindowPos(ImVec2(x, y));
+        ImGui::SetNextWindowSize(ImVec2(w, h));
+        ImGui::Begin("Inspector", nullptr, ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse);
+        Model* m = model();
+        if (doc && entry >= 0) {
+            switch (sel) {
+                case Sel::Entry: inspectEntry(m); break;
+                case Sel::Container:
+                    if (m && selIdx < int(m->extraFields.size())) {
+                        ImGui::Text("%s", m->extraFields[selIdx].first.c_str());
+                        drawFields(m->extraFields[selIdx].second);
+                        if (m->hasShiny) ImGui::TextDisabled("Shiny preview: View > Shiny filter preview (H)");
+                    }
+                    break;
+                case Sel::Bone: if (m && selIdx < int(m->bones.size())) inspectBone(m); break;
+                case Sel::Mesh: if (m && selIdx < int(m->meshes.size())) inspectMesh(m); break;
+                case Sel::Material: if (m && selIdx < int(m->materials.size())) inspectMaterial(m); break;
+                case Sel::Texture: if (m && selIdx < int(m->images.size())) inspectTexture(m); break;
+                case Sel::Anim: if (m && selIdx < int(m->anims.size())) inspectAnim(m); break;
+                default: inspectEntry(m); break;
+            }
+        }
+        ImGui::End();
+    }
+
+    void timeline(float x, float y, float w, float h) {
+        ImGui::SetNextWindowPos(ImVec2(x, y));
+        ImGui::SetNextWindowSize(ImVec2(w, h));
+        ImGui::Begin("Timeline", nullptr, ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar);
+        Model* m = model();
+        if (!m) { ImGui::TextDisabled("%s", status.c_str()); ImGui::End(); return; }
+        ImGui::SetNextItemWidth(220);
+        const char* cur = anim >= 0 ? m->anims[anim].name.c_str() : "(rest pose)";
+        if (ImGui::BeginCombo("##anim", cur)) {
+            if (ImGui::Selectable("(rest pose)", anim < 0)) anim = -1;
+            for (size_t i = 0; i < m->anims.size(); ++i)
+                if (ImGui::Selectable((m->anims[i].name + "##" + std::to_string(i)).c_str(), anim == int(i))) { anim = int(i); frame = 0; }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(playing ? "Pause" : "Play", ImVec2(60, 0))) playing = !playing;
+        ImGui::SameLine();
+        if (ImGui::Button("|<")) frame = 0;
+        ImGui::SameLine();
+        if (ImGui::Button("<")) { frame = std::max(0.f, std::floor(frame) - 1); playing = false; }
+        ImGui::SameLine();
+        if (ImGui::Button(">")) { frame = std::floor(frame) + 1; playing = false; }
+        ImGui::SameLine();
+        ImGui::Checkbox("Loop", &loop);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(100);
+        ImGui::SliderFloat("Speed", &speed, 0.05f, 4.f, "%.2fx", ImGuiSliderFlags_Logarithmic);
+        float len = anim >= 0 ? m->anims[anim].frameCount : 0;
+        ImGui::SetNextItemWidth(-1);
+        if (anim >= 0) ImGui::SliderFloat("##frame", &frame, 0, std::max(len, 1.f), "frame %.1f");
+        else ImGui::TextDisabled("Rest pose");
+        ImGui::TextDisabled("%s", status.c_str());
+        ImGui::End();
+    }
+
+    void helpWindow() {
+        if (!showHelp) return;
+        ImGui::Begin("Controls", &showHelp, ImGuiWindowFlags_AlwaysAutoResize);
+        ImGui::BulletText("Left drag: orbit    Right/middle drag: pan    Wheel: zoom");
+        ImGui::BulletText("F frame model, Space play/pause, Left/Right step frame");
+        ImGui::BulletText("T textures, L lighting, W wireframe, K skeleton, G grid, H shiny preview");
+        ImGui::BulletText("Ctrl+O open, Ctrl+S save, Ctrl+Z undo, Ctrl+Y redo");
+        ImGui::BulletText("Drop .fsys / .pkx / .dat / .sdr files onto the window to open them");
+        ImGui::BulletText("Every value edit patches the file in place; Save re-compresses the archive.");
+        ImGui::End();
+    }
+
+    void handleDialog() {
+        if (!dlg.draw()) return;
+        std::string p = dlg.result;
+        Model* m = model();
+        try {
+            switch (dlg.purpose) {
+                case DP_OPEN: load(p); break;
+                case DP_SAVEAS: saveTo(p); break;
+                case DP_GLTF: exportGltf(*m, p, true); setStatus("Exported " + p); break;
+                case DP_OBJ: exportObj(*m, p, anim >= 0 ? &m->anims[anim] : nullptr, frame); setStatus("Exported " + p); break;
+                case DP_TEXDIR: setStatus("Wrote " + std::to_string(exportTextures(*m, p)) + " textures to " + p); break;
+                case DP_EXPORT_TEX: {
+                    const Image& im = m->images[selIdx];
+                    if (writePng(p, im.rgba, im.width, im.height)) setStatus("Wrote " + p);
+                    break;
+                }
+                case DP_IMPORT_TEX: {
+                    std::vector<uint8_t> rgba;
+                    int w, h;
+                    if (!readImage(p, rgba, w, h)) throw FormatError("cannot read " + p);
+                    pushUndo();
+                    int idx = selIdx, e = entry;
+                    bool kp = keepPalette;
+                    queue([this, rgba, w, h, idx, e, kp] {
+                        doc->replaceImage(e, idx, rgba, w, h, kp);
+                        const Image& im = model()->images[idx];
+                        setStatus("Texture replaced (" + std::string(gx::texFmtName(im.format)) +
+                                  (w != im.width || h != im.height ? ", resized to fit" : "") + ")");
+                    }, true);
+                    break;
+                }
+                case DP_EXPORT_RAW: writeFile(p, doc->entryData(entry)); setStatus("Wrote " + p); break;
+                case DP_IMPORT_RAW: {
+                    pushUndo();
+                    Bytes raw = readFile(p);
+                    int e = entry;
+                    queue([this, raw, e] { doc->replaceEntry(e, raw); setStatus("Entry replaced"); }, true);
+                    break;
+                }
+            }
+        } catch (const std::exception& e) {
+            setStatus(std::string("Error: ") + e.what());
+        }
+    }
+
+    void keys() {
+        ImGuiIO& io = ImGui::GetIO();
+        if (io.WantTextInput) return;
+        bool ctrl = io.KeyCtrl || io.KeySuper;
+        if (ctrl && ImGui::IsKeyPressed(ImGuiKey_O)) dlg.show("Open FSYS / PKX / DAT / SDR", false, DP_OPEN, doc ? fs::path(doc->path).parent_path().string() : "", "", ".fsys .pkx .dat .sdr .bin <none>");
+        if (ctrl && ImGui::IsKeyPressed(ImGuiKey_S) && doc) saveTo(doc->path);
+        if (ctrl && ImGui::IsKeyPressed(ImGuiKey_Z)) queue([this] { doUndo(false); }, true);
+        if (ctrl && ImGui::IsKeyPressed(ImGuiKey_Y)) queue([this] { doUndo(true); }, true);
+        if (ctrl) return;
+        if (ImGui::IsKeyPressed(ImGuiKey_F) && model()) cam.frame(*model());
+        if (ImGui::IsKeyPressed(ImGuiKey_Space)) playing = !playing;
+        if (ImGui::IsKeyPressed(ImGuiKey_T)) vs.textures = !vs.textures;
+        if (ImGui::IsKeyPressed(ImGuiKey_L)) vs.lighting = !vs.lighting;
+        if (ImGui::IsKeyPressed(ImGuiKey_W)) vs.wireframe = !vs.wireframe;
+        if (ImGui::IsKeyPressed(ImGuiKey_K)) vs.skeleton = !vs.skeleton;
+        if (ImGui::IsKeyPressed(ImGuiKey_G)) vs.grid = !vs.grid;
+        if (ImGui::IsKeyPressed(ImGuiKey_H)) vs.shiny = !vs.shiny;
+        if (ImGui::IsKeyPressed(ImGuiKey_RightArrow)) { frame = std::floor(frame) + 1; playing = false; }
+        if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) { frame = std::max(0.f, std::floor(frame) - 1); playing = false; }
+    }
+
+    void mouse() {
+        ImGuiIO& io = ImGui::GetIO();
+        if (io.WantCaptureMouse) return;
+        ImVec2 mp = io.MousePos;
+        bool inside = mp.x >= vpX && mp.x < vpX + vpW && mp.y >= vpY && mp.y < vpY + vpH;
+        if (ImGui::IsMouseDragging(ImGuiMouseButton_Left) && inside) {
+            cam.yaw -= io.MouseDelta.x * 0.4f;
+            cam.pitch = std::clamp(cam.pitch + io.MouseDelta.y * 0.4f, -89.f, 89.f);
+        }
+        if ((ImGui::IsMouseDragging(ImGuiMouseButton_Right) || ImGui::IsMouseDragging(ImGuiMouseButton_Middle)) && inside) {
+            Mat4 v = cam.view();
+            Vec3 right{v.at(0, 0), v.at(0, 1), v.at(0, 2)}, up{v.at(1, 0), v.at(1, 1), v.at(1, 2)};
+            float s = cam.dist * 0.0015f;
+            cam.target = cam.target + right * (-io.MouseDelta.x * s) + up * (io.MouseDelta.y * s);
+        }
+        if (inside && io.MouseWheel != 0) cam.dist *= std::pow(0.88f, io.MouseWheel);
+    }
+
+    void frameUpdate(float dt) {
+        Model* m = model();
+        if (!m) return;
+        const Animation* a = anim >= 0 && anim < int(m->anims.size()) ? &m->anims[anim] : nullptr;
+        if (a && playing) {
+            frame += dt * a->fps * speed;
+            if (frame > a->frameCount) frame = loop && a->frameCount > 0 ? std::fmod(frame, a->frameCount) : a->frameCount;
+        }
+        evaluatePose(*m, a, frame, pose);
+    }
+};
+
+void dropCallback(GLFWwindow* w, int count, const char** paths) {
+    auto* app = static_cast<App*>(glfwGetWindowUserPointer(w));
+    if (count > 0) app->pendingDrop = paths[0];
+}
+
+GLFWwindow* createWindow(int w, int h, bool visible, const char* title) {
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
+    glfwWindowHint(GLFW_VISIBLE, visible ? GLFW_TRUE : GLFW_FALSE);
+    glfwWindowHint(GLFW_SAMPLES, visible ? 4 : 0);
+    GLFWwindow* win = glfwCreateWindow(w, h, title, nullptr, nullptr);
+    if (!win) return nullptr;
+    glfwMakeContextCurrent(win);
+    if (!gladLoadGL(glfwGetProcAddress)) { glfwDestroyWindow(win); return nullptr; }
+    return win;
+}
+
+}  // namespace
+
+int runGui(const std::string& initialFile) {
+    if (!glfwInit()) { std::fprintf(stderr, "GLFW init failed (no display?)\n"); return 1; }
+    App app;
+    app.win = createWindow(1600, 950, true, "fsysview");
+    if (!app.win) { std::fprintf(stderr, "could not create an OpenGL 3.3 window\n"); glfwTerminate(); return 1; }
+    glfwSwapInterval(1);
+    glfwSetWindowUserPointer(app.win, &app);
+    glfwSetDropCallback(app.win, dropCallback);
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGui::StyleColorsDark();
+    ImGuiStyle& st = ImGui::GetStyle();
+    st.WindowRounding = 0; st.FrameRounding = 3; st.GrabRounding = 3;
+    ImGui_ImplGlfw_InitForOpenGL(app.win, true);
+    ImGui_ImplOpenGL3_Init("#version 330");
+    app.R.init();
+    if (!initialFile.empty()) app.load(initialFile);
+    else app.setStatus("Ready. Ctrl+O to open an archive, or drop a file on the window.");
+
+    double last = glfwGetTime();
+    while (!glfwWindowShouldClose(app.win)) {
+        glfwPollEvents();
+        app.applyPending();  // edits queued by last frame's widgets
+        if (!app.pendingDrop.empty()) { std::string p = app.pendingDrop; app.pendingDrop.clear(); app.load(p); }
+        double now = glfwGetTime();
+        float dt = float(now - last);
+        last = now;
+        ImGui_ImplOpenGL3_NewFrame();
+        ImGui_ImplGlfw_NewFrame();
+        ImGui::NewFrame();
+
+        int fbw, fbh, ww, wh;
+        glfwGetFramebufferSize(app.win, &fbw, &fbh);
+        glfwGetWindowSize(app.win, &ww, &wh);
+        float menuH = ImGui::GetFrameHeight();
+        float leftW = 300, rightW = 400, bottomH = 96;
+        app.menu();
+        app.scenePanel(0, menuH, leftW, float(wh) - menuH);
+        app.inspector(float(ww) - rightW, menuH, rightW, float(wh) - menuH);
+        app.timeline(leftW, float(wh) - bottomH, float(ww) - leftW - rightW, bottomH);
+        app.helpWindow();
+        if (app.showDemo) ImGui::ShowDemoWindow(&app.showDemo);
+        if (app.dlg.open && !ImGui::IsPopupOpen("##filedlg")) ImGui::OpenPopup("##filedlg");
+        app.handleDialog();
+        app.keys();
+        app.vpX = leftW; app.vpY = menuH; app.vpW = std::max(1.f, float(ww) - leftW - rightW); app.vpH = std::max(1.f, float(wh) - menuH - bottomH);
+        app.mouse();
+        app.frameUpdate(dt);
+        ImGui::Render();
+
+        float sx = ww ? float(fbw) / ww : 1, sy = wh ? float(fbh) / wh : 1;
+        glViewport(0, 0, fbw, fbh);
+        glClearColor(0.1f, 0.1f, 0.11f, 1);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        int vx = int(app.vpX * sx), vy = int((float(wh) - app.vpY - app.vpH) * sy), vw = int(app.vpW * sx), vh = int(app.vpH * sy);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(vx, vy, vw, vh);
+        glViewport(vx, vy, vw, vh);
+        glClearColor(app.vs.bg[0], app.vs.bg[1], app.vs.bg[2], 1);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glDisable(GL_SCISSOR_TEST);
+        if (app.model()) app.R.draw(app.pose, app.cam.view(), app.cam.proj(app.vpW / app.vpH), app.vs);
+        glViewport(0, 0, fbw, fbh);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        glfwSwapBuffers(app.win);
+    }
+    app.R.shutdown();
+    ImGui_ImplOpenGL3_Shutdown();
+    ImGui_ImplGlfw_Shutdown();
+    ImGui::DestroyContext();
+    glfwDestroyWindow(app.win);
+    glfwTerminate();
+    return 0;
+}
+
+int renderOffscreen(const std::string& file, const std::string& outPng, const RenderOptions& o) {
+    auto doc = Document::open(file);
+    int e = o.entry;
+    if (e < 0) for (size_t i = 0; i < doc->models.size(); ++i) if (doc->models[i].model) { e = int(i); break; }
+    if (e < 0 || !doc->models[e].model) { std::fprintf(stderr, "no model in %s\n", file.c_str()); return 1; }
+    Model& m = *doc->models[e].model;
+    if (!glfwInit()) { std::fprintf(stderr, "GLFW init failed (needs a display, e.g. xvfb-run)\n"); return 1; }
+    GLFWwindow* win = createWindow(64, 64, false, "offscreen");
+    if (!win) { std::fprintf(stderr, "could not create GL context\n"); glfwTerminate(); return 1; }
+    GLuint fbo, color, depth;
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glGenRenderbuffers(1, &color);
+    glBindRenderbuffer(GL_RENDERBUFFER, color);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, o.width, o.height);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color);
+    glGenRenderbuffers(1, &depth);
+    glBindRenderbuffer(GL_RENDERBUFFER, depth);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, o.width, o.height);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+    Renderer R;
+    R.init();
+    R.setModel(&m);
+    ViewSettings vs;
+    vs.shiny = o.shiny;
+    vs.skeleton = o.skeleton;
+    vs.wireframe = o.wireframe;
+    vs.meshVisible.assign(m.meshes.size(), 1);
+    Camera cam;
+    cam.frame(m);
+    cam.yaw = o.yaw;
+    cam.pitch = o.pitch;
+    Pose pose;
+    const Animation* a = o.anim >= 0 && o.anim < int(m.anims.size()) ? &m.anims[o.anim] : nullptr;
+    evaluatePose(m, a, o.frame, pose);
+    glViewport(0, 0, o.width, o.height);
+    glClearColor(vs.bg[0], vs.bg[1], vs.bg[2], 1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    R.draw(pose, cam.view(), cam.proj(float(o.width) / o.height), vs);
+    std::vector<uint8_t> px(size_t(o.width) * o.height * 4), flip(px.size());
+    glReadPixels(0, 0, o.width, o.height, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    for (int y = 0; y < o.height; ++y)
+        std::memcpy(&flip[size_t(y) * o.width * 4], &px[size_t(o.height - 1 - y) * o.width * 4], size_t(o.width) * 4);
+    bool ok = writePng(outPng, flip, o.width, o.height);
+    R.shutdown();
+    glfwDestroyWindow(win);
+    glfwTerminate();
+    std::printf("%s %s (entry %d, %s, frame %.1f)\n", ok ? "rendered" : "FAILED", outPng.c_str(), e,
+                a ? a->name.c_str() : "rest pose", o.frame);
+    return ok ? 0 : 1;
+}
+
+}  // namespace fv
