@@ -59,6 +59,7 @@ GameCube/Wii GPUs have no programmable pixel shaders. A material's "shader" is a
 - HSD joint animations (FOBJ packed keys, exact port of the game's Hermite / linear / constant evaluation).
 - HSD material colour animations and texture animations (image swaps such as blinking eyes, plus UV scrolling and scaling).
 - SDR actions: per-bone curves, quantised values, Hermite tangents, sampled tracks (held per frame, as in the game).
+- SDR action length comes from the action header (end time at +0x0C, seconds × 60). The curves are cut from one long timeline shared by all actions and still carry the neighbouring clips' keys, so the last key is not the clip's end. With the header lengths, every looping clip (`wait`, `run`, ...) returns exactly to its first pose. For example, Giratina's `wait` is 120 frames and Dialga's is 180.
 - SDR material curves: eye blinks (UV steps through an eye atlas in `tx_wink` / `tx_sleep` / `tx_wakeup`, also in idle animations) and glow pulses (emission colour, e.g. Dialga's lines and Giratina's red spots). The viewer plays both.
 - Timeline with play, pause, step, loop and speed controls.
 - Curve viewer: plot plus key table. **Key values can be edited**; they are re-encoded in the key's original precision.

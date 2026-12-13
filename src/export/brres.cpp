@@ -810,7 +810,7 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
             if (!wantSrt && !wantClr && !wantVis && !wantShp) continue;
             AnimExtra X;
             X.anim = int(ai);
-            X.frames = std::max(1, int(std::ceil(A.frameCount)));
+            X.frames = std::max(1, int(std::ceil(A.frameCount - 0.01f)));
             int F = X.frames;
             // candidate SRT layers (UV-mapped references whose layer has a UV curve)
             struct SrtCand { size_t mo; int ref; tev::TexGen g; Aff inv0; };
@@ -1673,7 +1673,7 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
     // ======================================================== CHR0
     for (size_t ai = 0; ai < animList.size(); ++ai) {
         const Animation& A = m.anims[animList[ai]];
-        int frames = std::max(1, int(std::ceil(A.frameCount)));
+        int frames = std::max(1, int(std::ceil(A.frameCount - 0.01f)));
         // sample every bone with a track
         std::vector<int> bonesOut;
         std::set<int> animated;
@@ -1744,7 +1744,7 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
     // ======================================================== PAT0 (texture swaps)
     for (size_t pi = 0; pi < patList.size(); ++pi) {
         const Animation& A = m.anims[patList[pi]];
-        int frames = std::max(1, int(std::ceil(A.frameCount)));
+        int frames = std::max(1, int(std::ceil(A.frameCount - 0.01f)));
         // material -> list of (ref index, keys)
         struct PKey { float frame; int tex, plt; };
         struct Track { int ref; bool palette = false; std::vector<PKey> keys; };

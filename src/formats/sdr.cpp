@@ -565,9 +565,9 @@ struct SdrLoader {
                 A.srcOffset = ao;
                 A.name = actions ? str(ao) : "action_" + std::to_string(a);
                 A.fps = 60.f;
-                addF(A.fields, "Unknown 0x04 (f32)", FieldType::F32, ao + 4);
-                addF(A.fields, "Length (s)", FieldType::F32, ao + 8, "Animation duration in seconds");
-                addF(A.fields, "Length 2 (s)", FieldType::F32, ao + 0x0C);
+                addF(A.fields, "Marker 0x04 (s)", FieldType::F32, ao + 4, "Event time inside the clip (e.g. hit frame)");
+                addF(A.fields, "Marker 0x08 (s)", FieldType::F32, ao + 8, "Second event / loop time inside the clip");
+                addF(A.fields, "Length (s)", FieldType::F32, ao + 0x0C, "Clip length; frames = seconds x 60");
                 m.anims.push_back(A);
             }
             meshNodes.clear();
@@ -579,9 +579,15 @@ struct SdrLoader {
             }
             loadAnims(nActions);
             if (s == 0) loadMaterialAnims(nActions);  // material curves are indexed by the first skeleton's actions
+            // Clip length: the action header's end time (+0x0C, seconds). The curves
+            // are cut from one long timeline shared by all actions and still hold
+            // keys of the neighbouring clips (negative times and past the end), so
+            // the last key is only a fallback for actions without a length.
             for (size_t a = animBase; a < m.anims.size(); ++a) {
-                float len = rdf(b, m.anims[a].srcOffset + 8) * m.anims[a].fps;
-                if (std::isfinite(len) && len > m.anims[a].frameCount) m.anims[a].frameCount = len;
+                Animation& A = m.anims[a];
+                float end = rdf(b, A.srcOffset + 0x0C) * A.fps, mid = rdf(b, A.srcOffset + 8) * A.fps;
+                if (!std::isfinite(end) || end <= 0) end = std::isfinite(mid) && mid > 0 ? mid : 0;
+                if (end > 0) A.frameCount = end;
             }
             m.notes.push_back("skeleton '" + skName + "': " + std::to_string(nActions) + " actions");
         }
