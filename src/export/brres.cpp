@@ -510,6 +510,9 @@ Vec4 evalProgram(const tev::Program& p, const Material* mat, const EvalIn& in, c
 BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& path, const BrresOptions& opt) {
     BrresReport rep;
     std::string modelName = sanitize(opt.modelName.empty() ? m.name : opt.modelName, "model");
+    // optional name prefixes (bones: MDL0, CHR0, VIS0; materials: MDL0, shaders, SRT0, PAT0, CLR0)
+    std::string bonePrefix = opt.bonePrefix.empty() ? "" : sanitize(opt.bonePrefix, "");
+    std::string matPrefix = opt.materialPrefix.empty() ? "" : sanitize(opt.materialPrefix, "");
 
     // ---------------------------------------------------------- skeleton
     Pose rest;
@@ -519,11 +522,11 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
     std::vector<std::string> boneNames(nb);
     {
         std::set<std::string> used;
-        for (size_t i = 0; i < nb; ++i) boneNames[i] = uniqueName(used, sanitize(m.bones[i].name, "bone" + std::to_string(i)));
+        for (size_t i = 0; i < nb; ++i) boneNames[i] = uniqueName(used, bonePrefix + sanitize(m.bones[i].name, "bone" + std::to_string(i)));
     }
     bool noBones = nb == 0;
 
-    if (noBones) { nb = 1; boneNames = {"TopN"}; }
+    if (noBones) { nb = 1; boneNames = {bonePrefix + "TopN"}; }
 
     // ---------------------------------------------------------- textures
     struct OutTex { std::string name; int image; bool palette; };
@@ -531,11 +534,35 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
     std::map<int, int> imageTex;
     {
         std::set<std::string> used;
+        // Identical images (same format, size, pixel data incl. mip levels and
+        // palette) become one TEX0/PLT0; every material and PAT0 key that used a
+        // duplicate points at the first copy.
+        std::map<std::string, int> byContent;
         for (size_t i = 0; i < m.images.size(); ++i) {
             const Image& im = m.images[i];
             if (!gx::isKnownFormat(im.format) || !inRange(src, im.dataOffset, gx::imageSize(im.format, im.width, im.height))) continue;
+            bool pal = gx::isPaletted(im.format) && im.palOffset != 0;
+            size_t len = 0;
+            int w = im.width, h = im.height;
+            for (int l = 0; l < std::max(1, im.mipLevels); ++l) {
+                size_t sz = gx::imageSize(im.format, w, h);
+                if (l > 0 && (len + sz > im.dataCapacity || !inRange(src, im.dataOffset, len + sz))) break;
+                len += sz;
+                w = std::max(1, w / 2); h = std::max(1, h / 2);
+            }
+            std::string key = std::to_string(im.format) + "/" + std::to_string(im.width) + "x" + std::to_string(im.height) + "/" +
+                              std::to_string(len) + "|";
+            key.append(reinterpret_cast<const char*>(src.data() + im.dataOffset), len);
+            if (pal) {
+                key += "|" + std::to_string(im.palFormat) + "|";
+                size_t pb = size_t(im.palCount) * 2;
+                if (inRange(src, im.palOffset, pb)) key.append(reinterpret_cast<const char*>(src.data() + im.palOffset), pb);
+            }
+            auto it = byContent.find(key);
+            if (it != byContent.end()) { imageTex[int(i)] = it->second; ++rep.duplicateTextures; continue; }
+            byContent[key] = int(texs.size());
             imageTex[int(i)] = int(texs.size());
-            texs.push_back({uniqueName(used, sanitize(im.name, "tex")), int(i), gx::isPaletted(im.format) && im.palOffset != 0});
+            texs.push_back({uniqueName(used, sanitize(im.name, "tex")), int(i), pal});
         }
     }
 
@@ -547,7 +574,7 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
         for (size_t i = 0; i < m.materials.size(); ++i) {
             OutMaterial om;
             om.src = int(i);
-            om.name = uniqueName(used, sanitize(m.materials[i].name, "mat" + std::to_string(i)));
+            om.name = uniqueName(used, matPrefix + sanitize(m.materials[i].name, "mat" + std::to_string(i)));
             om.prog = tev::build(m, &m.materials[i]);
             for (const tev::TexGen& g : om.prog.texgens) {
                 const TexLayer& L = m.materials[i].layers[g.layer];
@@ -560,7 +587,7 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
             mats.push_back(std::move(om));
         }
         OutMaterial def;
-        def.name = uniqueName(used, "default_mat");
+        def.name = uniqueName(used, matPrefix + "default_mat");
         def.prog = tev::buildDefault();
         mats.push_back(std::move(def));
     }
@@ -1090,14 +1117,18 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
     std::vector<std::string> vtxNames, nrmNames, clrNames, uvNames, objNames, matNames, shdNames;
     struct ObjArrays { int vtx = -1, nrm = -1, clr = -1; std::vector<int> uv; };
     std::vector<ObjArrays> oa(objs.size());
-    // Array names follow BrawlCrate: position/normal/colour sets share the
-    // object's name, UV sets are numbered "#0", "#1", ...; shape targets are
-    // "<object>_shape<k>" in both the vertex and normal groups.
+    // Objects are "polygon0", "polygon1", ...; their position, normal and colour
+    // arrays are named after the source mesh (unique per group), UV sets are
+    // "#0", "#1", ...; shape targets are "<array>_shape<k>".
+    std::set<std::string> usedArr;
     for (size_t i = 0; i < objs.size(); ++i) {
-        objs[i].vtxName = objs[i].nrmName = objs[i].name;
-        oa[i].vtx = int(vtxNames.size()); vtxNames.push_back(objs[i].name);
-        oa[i].nrm = int(nrmNames.size()); nrmNames.push_back(objs[i].name);
-        if (objs[i].hasColor) { oa[i].clr = int(clrNames.size()); clrNames.push_back(objs[i].name); }
+        const std::string& mn = m.meshes[objs[i].srcMesh].name;
+        std::string an = uniqueName(usedArr, sanitize(mn, "mesh" + std::to_string(objs[i].srcMesh)));
+        if (an.rfind("polygon", 0) == 0) an = uniqueName(usedArr, "mesh_" + an);  // never look like an object name
+        objs[i].vtxName = objs[i].nrmName = an;
+        oa[i].vtx = int(vtxNames.size()); vtxNames.push_back(an);
+        oa[i].nrm = int(nrmNames.size()); nrmNames.push_back(an);
+        if (objs[i].hasColor) { oa[i].clr = int(clrNames.size()); clrNames.push_back(an); }
         for (size_t u = 0; u < objs[i].uvSets.size(); ++u) {
             if (objs[i].uvSets[u].empty()) { oa[i].uv.push_back(-1); continue; }
             oa[i].uv.push_back(int(uvNames.size()));
@@ -1108,7 +1139,7 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
     std::vector<std::vector<int>> morphVtx(objs.size()), morphNrm(objs.size());  // array indices of shape targets
     for (size_t i = 0; i < objs.size(); ++i)
         for (size_t k = 0; k < objs[i].morphPos.size(); ++k) {
-            std::string n = objs[i].name + "_shape" + std::to_string(k);
+            std::string n = uniqueName(usedArr, objs[i].vtxName + "_shape" + std::to_string(k));
             morphVtx[i].push_back(int(vtxNames.size())); vtxNames.push_back(n);
             morphNrm[i].push_back(int(nrmNames.size())); nrmNames.push_back(n);
         }

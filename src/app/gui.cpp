@@ -150,6 +150,7 @@ struct App {
     int anim = -1;
     bool tposeOn = false;  // show the bind (T) pose
     BrresOptions brawlOpt;  // which Brawl animation files to write
+    char bonePrefixBuf[64] = "", matPrefixBuf[64] = "";
     float frame = 0;
     bool playing = true, loop = true;
     float speed = 1.f;
@@ -345,6 +346,11 @@ struct App {
                 ImGui::MenuItem("  VIS0 v3  bone visibility", nullptr, &brawlOpt.vis0);
                 ImGui::MenuItem("  SHP0 v3  morph targets", nullptr, &brawlOpt.shp0);
                 ImGui::EndDisabled();
+                ImGui::Separator();
+                ImGui::SetNextItemWidth(160);
+                ImGui::InputTextWithHint("Bone name prefix", "e.g. gira_", bonePrefixBuf, sizeof bonePrefixBuf);
+                ImGui::SetNextItemWidth(160);
+                ImGui::InputTextWithHint("Material name prefix", "e.g. gira_", matPrefixBuf, sizeof matPrefixBuf);
                 ImGui::PopItemFlag();
                 ImGui::EndMenu();
             }
@@ -844,6 +850,8 @@ struct App {
                 case DP_OBJ: exportObj(*m, p, anim >= 0 ? &m->anims[anim] : nullptr, frame, tposeOn); setStatus("Exported " + p); break;
                 case DP_BRRES: {
                     BrresOptions bo = brawlOpt;
+                    bo.bonePrefix = bonePrefixBuf;
+                    bo.materialPrefix = matPrefixBuf;
                     bo.tPose = tposeOn;  // T-pose shown -> T-posed MDL0
                     BrresReport r = exportBrres(*m, doc->entryData(entry), p, bo);
                     char buf[256];

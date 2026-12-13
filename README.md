@@ -104,11 +104,11 @@ The rest pose is off by up to 20 units on the same models. Five bones differ fro
 
 | Section | Contents |
 |---|---|
-| **Names** | Objects are `polygon0`, `polygon1`, ... in mesh order. Following BrawlCrate, their position, normal and colour arrays share that name, UV sets are `#0`, `#1`, ..., and shape targets are `polygonN_shapeK`. |
+| **Names** | Objects are `polygon0`, `polygon1`, ... in mesh order. Position, normal and colour arrays are named after the source mesh (e.g. `dialga_body_2800_part_0`), UV sets are `#0`, `#1`, ..., and shape targets are `<array>_shape<k>`. |
 | **MDL0 v9** | Bone tree with SRT, bind and inverse-bind matrices. The real inverse bind matrices are kept, so PBR models whose bind pose differs from their rest pose skin correctly. NodeTree / NodeMix / DrawOpa / DrawXlu definitions; one envelope node per unique weight set. One object per mesh, with position, normal, colour and UV arrays. Objects are single-bound when every vertex uses one bone; otherwise they are weighted, split into groups of up to 10 matrices with the position/normal matrix loads. |
 | **Materials** | Cull mode, translucent (XLU) flag, alpha test, depth and blend from the HSD PE state, light channels (lit, vertex colour or flat) and texture references (wrap and filters). Texgens are UV or reflection (EnvCamera). HSD UV scale/rotation/translation is baked into the UV arrays. |
 | **Shaders** | The decompiled TEV program of every material (see *Shaders*) is compiled to real GX TEV stages. Intermediate results get PREV/C0–C2 by register allocation, constants are packed into konst colours K0–K3 (whole registers for colours, single channels for scalars) or preloaded C registers, and texture and colour-channel orders are set. Up to 16 stages; the samples use 3–10. |
-| **TEX0 / PLT0** | Original GX texture data with all mip levels, copied bit for bit, and palettes for C4/C8/C14X2. |
+| **TEX0 / PLT0** | Original GX texture data with all mip levels, copied bit for bit, and palettes for C4/C8/C14X2. Identical images are written once: same format, size, pixel data (every mip level) and palette. Materials and PAT0 keys that used a copy point at that single texture. The samples go from 44 to 19 textures (Groudon), 56 to 18 (Rayquaza), 15 to 8 (Dialga). |
 | **CHR0 v4** | Every skeletal animation, sampled per frame from the same evaluator the viewer uses, converted to scale / XYZ Euler degrees / translation, then reduced to Hermite (I12) keys within a tight tolerance. Constant channels become fixed values. |
 | **SRT0 v4** | Texture scale / rotation / translation per material and texture reference: HSD UV scrolls (all five Colosseum/XD samples) and the PBR eye-atlas blinks. The game's UV transform is evaluated per frame, made relative to the transform baked into the UV arrays, and converted to NW4R's Maya texture-matrix parameters. Constant components become fixed values, the rest I12 keys. |
 | **PAT0 v3** | Texture-swap tracks (HSD image swaps), with palettes when the frames are paletted. |
@@ -116,7 +116,9 @@ The rest pose is off by up to 20 units on the same models. Five bones differ fro
 | **VIS0 v3** | Bone visibility: a visibility bone (the bone an object is drawn with) is switched off on frames where the animation collapses it to zero scale. |
 | **SHP0 v3** | Morph (shape) animation. Each morph target is written as an extra vertex and normal array, converted exactly like the base mesh; the blend value becomes per-target weights. |
 
-CLI options: `--entry N`, `--name NAME` (model name), `--tpose`, `--no-anims` (MDL0 + textures only), `--no-chr0`, `--no-srt0`, `--no-pat0`, `--no-clr0`, `--no-vis0`, `--no-shp0`, or `--only chr0,srt0,...`. In the editor, `File > Brawl export contents` has the same switches.
+CLI options: `--entry N`, `--name NAME` (model name), `--bone-prefix TEXT`, `--material-prefix TEXT`, `--tpose`, `--no-anims` (MDL0 + textures only), `--no-chr0`, `--no-srt0`, `--no-pat0`, `--no-clr0`, `--no-vis0`, `--no-shp0`, or `--only chr0,srt0,...`. In the editor, `File > Brawl export contents` has the same switches and the two prefix fields.
+
+**Name prefixes:** `--bone-prefix` is prepended to every bone name, in the MDL0 and in the CHR0 and VIS0 entries. `--material-prefix` is prepended to every material name and its shader, in the MDL0 and in the SRT0, PAT0 and CLR0 entries. Names are made safe and unique after the prefix is added. Objects, arrays and textures keep their names.
 
 Which files the samples produce: CHR0 for every animation; SRT0 for every animation with a UV scroll or eye blink (5–11 per model); CLR0 for Dialga (11) and Giratina (13). None of the samples have texture swaps, visibility changes or morph targets, so PAT0, VIS0 and SHP0 were checked with a synthetic test (Kyogre with an added image swap, a bone collapsed to zero scale, and three morph targets).
 
