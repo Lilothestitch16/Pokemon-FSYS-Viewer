@@ -22,6 +22,7 @@ Loose `.pkx`, `.dat` and `.sdr` files can also be opened directly.
 **Models**
 - HSD: the JOBJ tree (bones and inverse bind matrices); DOBJ, MOBJ, TOBJ and POBJ; GX display lists (quads, triangles, strips, fans; direct, index8 and index16 attributes; every component type; NBT normals; vertex colours; up to 4 UV sets).
 - HSD skinning: envelope (multi-weight) skinning, single-bind joints, and rigid POBJs.
+- Envelope meshes whose owner joint is not a skeleton root follow sysdolphin's `_HSD_mkEnvelopeModelNodeMtx`: they are first moved by inverse(skeleton root) × owner, evaluated each frame. Lugia's and Groudon's envelope matrices are relative to their skeleton root (Lugia's hip joint with its 1.5× scale), so without this rule their meshes came out about 2× too large and their wings bent wrongly. The T-pose places Colosseum/XD bound joints through the same skeleton frame.
 - HSD morphs: shape sets, played by shape animations, with a manual blend slider.
 - SDR: multiple skeletons, joint / null / mesh nodes, Maya joint-orient and pivot transforms, 1-bone, 2-bone and override weight tables, and mesh parts with their own materials.
 
@@ -116,7 +117,9 @@ The rest pose is off by up to 20 units on the same models. Five bones differ fro
 | **VIS0 v3** | Bone visibility: a visibility bone (the bone an object is drawn with) is switched off on frames where the animation collapses it to zero scale. |
 | **SHP0 v3** | Morph (shape) animation. Each morph target is written as an extra vertex and normal array, converted exactly like the base mesh; the blend value becomes per-target weights. |
 
-CLI options: `--entry N`, `--name NAME` (model name), `--bone-prefix TEXT`, `--material-prefix TEXT`, `--tpose`, `--no-anims` (MDL0 + textures only), `--no-chr0`, `--no-srt0`, `--no-pat0`, `--no-clr0`, `--no-vis0`, `--no-shp0`, or `--only chr0,srt0,...`. In the editor, `File > Brawl export contents` has the same switches and the two prefix fields.
+CLI options: `--entry N`, `--name NAME` (model name), `--bone-prefix TEXT`, `--material-prefix TEXT`, `--tristrip`, `--tpose`, `--no-anims` (MDL0 + textures only), `--no-chr0`, `--no-srt0`, `--no-pat0`, `--no-clr0`, `--no-vis0`, `--no-shp0`, or `--only chr0,srt0,...`. In the editor, `File > Brawl export contents` has the same switches and the two prefix fields.
+
+**Triangle strips (`--tristrip`, or `Triangle strips (tristripper)` in the editor):** objects are drawn with GX triangle strips instead of plain triangle lists. First, vertices that are identical in every attribute (position, normal, colour, UVs, morph targets, bone) are merged, so strips can run across mesh seams. Then a greedy stripper builds strips inside each matrix group, keeping every triangle's facing (GX strips alternate winding). Leftover single triangles stay in a list. Same triangles and facing as the list export, checked on every object of all 8 models (`brres_check.py --same-tris list.brres`). Vertex indices sent drop by 40–60% (Lugia 2712 → 1110, Dialga 8394 → 4836), display lists by 30–55%, and files by 3–12%.
 
 **Name prefixes:** `--bone-prefix` is prepended to every bone name, in the MDL0 and in the CHR0 and VIS0 entries. `--material-prefix` is prepended to every material name and its shader, in the MDL0 and in the SRT0, PAT0 and CLR0 entries. Names are made safe and unique after the prefix is added. Objects, arrays and textures keep their names.
 

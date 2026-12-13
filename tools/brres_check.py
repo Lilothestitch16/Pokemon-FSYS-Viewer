@@ -283,6 +283,7 @@ def parse_mdl0(d, at):
         o, end = poff, poff + psz
         mtx = [None] * 10
         verts = []
+        tris = []
         faces = 0
         while o < end:
             op = d[o]
@@ -294,9 +295,11 @@ def parse_mdl0(d, at):
                     mtx[a_ // 12] = n_
                 if n_ >= len(node_bone): err(f"object {on}: matrix node {n_}")
                 o += 5; continue
-            if op == 0x90:
+            if op in (0x90, 0x98):
                 cnt = u16(d, o + 1); o += 3
-                if cnt % 3: err(f"object {on}: triangle count")
+                if op == 0x90 and cnt % 3: err(f"object {on}: triangle count")
+                if op == 0x98 and cnt < 3: err(f"object {on}: strip shorter than 3")
+                first = len(verts)
                 for _ in range(cnt):
                     v = {}
                     for kind, sz in attrs:
@@ -309,7 +312,14 @@ def parse_mdl0(d, at):
                     else:
                         v["node"] = node
                     verts.append(v)
-                faces += cnt // 3
+                seq = verts[first:]
+                if op == 0x90:
+                    faces += cnt // 3
+                    tris.extend((seq[k], seq[k + 1], seq[k + 2]) for k in range(0, cnt, 3))
+                else:
+                    faces += cnt - 2
+                    for k in range(cnt - 2):
+                        tris.append((seq[k], seq[k + 1], seq[k + 2]) if k % 2 == 0 else (seq[k + 1], seq[k], seq[k + 2]))
                 continue
             err(f"object {on}: unknown opcode {op:#x} at {o-oo:#x}")
             break
@@ -321,7 +331,12 @@ def parse_mdl0(d, at):
             for k in range(8):
                 if f"uv{k}" in v and v[f"uv{k}"] >= len(uv.get(uvids[k], [])): err(f"object {on}: uv index"); break
         vname = [n for n, ao in G[2].items() if u32(d, ao + 0x10) == vid]
-        objs.append(dict(name=on, index=idx, verts=verts, P=P, N=nrm.get(nid, []), node=node, vname=vname[0] if vname else None))
+        def canon(t):  # oriented triangle as (position, matrix node), rotation-normalised
+            k = [(tuple(round(c, 5) for c in P[v["pos"]]) if v["pos"] < len(P) else v["pos"], v["node"]) for v in t]
+            return min(tuple(k[i:] + k[:i]) for i in range(3))
+        tri_set = sorted(canon(t) for t in tris)
+        objs.append(dict(name=on, index=idx, verts=verts, P=P, N=nrm.get(nid, []), node=node, vname=vname[0] if vname else None,
+                         tris=tri_set, prims=psz))
     model["objs"] = objs
     model["arrays"] = dict(vtx=len(vtx), nrm=len(nrm), clr=len(clr), uv=len(uv))
     model["tex_links"] = list(G[9].keys())
@@ -560,27 +575,34 @@ def read_obj(path):
 
 
 def compare(model, posed, ref_path, label):
-    ref = read_obj(ref_path)
-    scale = 1.0
-    allp = [p for o in ref for p in o]
-    if allp:
-        scale = max(max(p[k] for p in allp) - min(p[k] for p in allp) for k in range(3))
-    worst = 0
-    used = set()
+    """Each exported object must lie on one OBJ object: every posed vertex must
+    coincide with a vertex of it (objects may hold fewer, merged vertices)."""
+    import numpy as np
+    from scipy.spatial import cKDTree
+    ref = [np.array(o) for o in read_obj(ref_path) if o]
+    allp = np.vstack(ref)
+    scale = float(np.ptp(allp, axis=0).max())
+    worst = 0.0
     for oi, pts in enumerate(posed):
+        P = np.array(pts)
         best = None
-        for ri, r in enumerate(ref):
-            if ri in used or len(r) != len(pts): continue
-            e = max((max(abs(a[k] - b[k]) for k in range(3)) for a, b in zip(pts, r)), default=0)
-            if best is None or e < best[0]: best = (e, ri)
+        for r in ref:
+            if len(r) < len(P): continue
+            e = float(cKDTree(r).query(P)[0].max())
+            if best is None or e < best: best = e
         if best is None:
             err(f"{label}: object {model['objs'][oi]['name']} has no OBJ counterpart")
             continue
-        used.add(best[1])
-        worst = max(worst, best[0])
+        worst = max(worst, best)
     rel = worst / scale if scale else worst
     print(f"  {label}: {len(posed)} objects matched, max vertex error {worst:.5f} ({rel*100:.4f}% of model size)")
     if rel > 2e-3: err(f"{label}: geometry error {rel*100:.3f}% of model size")
+
+
+def parse_mdl0_file(path):
+    d = open(path, "rb").read()
+    folders = group(d, u16(d, 0xC) + 8)
+    return parse_mdl0(d, list(group(d, folders["3DModels(NW4R)"]).values())[0])
 
 
 # ---------------------------------------------------------------- main
@@ -659,6 +681,17 @@ def main():
     while i < len(args):
         if args[i] == "--obj":
             compare(model, pose_objects(model, rest_local), args[i + 1], "rest pose")
+            i += 2
+        elif args[i] == "--same-tris":  # every object draws exactly the triangles (and facing) of another export
+            other = parse_mdl0_file(args[i + 1])
+            o2 = {o['name']: o for o in other['objs']}
+            n_t = n_b1 = n_b2 = 0
+            for o in model['objs']:
+                ref = o2.get(o['name'])
+                if ref is None: err(f"--same-tris: {o['name']} missing in {args[i + 1]}"); continue
+                if o['tris'] != ref['tris']: err(f"--same-tris: {o['name']} triangles differ ({len(o['tris'])} vs {len(ref['tris'])})")
+                n_t += len(o['tris']); n_b1 += o['prims']; n_b2 += ref['prims']
+            print(f"  same triangles as {args[i + 1].split('/')[-1]}: {n_t} triangles; display lists {n_b1} vs {n_b2} bytes")
             i += 2
         elif args[i] == "--anim":
             ci, frame, ref = int(args[i + 1]), float(args[i + 2]), args[i + 3]

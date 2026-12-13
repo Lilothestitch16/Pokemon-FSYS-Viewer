@@ -448,6 +448,75 @@ bool constantTrack(const std::vector<float>& y, float eps) {
     return true;
 }
 
+// ---------------------------------------------------------- triangle strips
+// GX strips: triangle k is (s[k], s[k+1], s[k+2]) for even k and
+// (s[k+1], s[k], s[k+2]) for odd k, so every strip triangle keeps the facing
+// (cyclic vertex order) of the original triangle it replaces. Greedy builder:
+// start at the triangle with the fewest free neighbours, try its three
+// rotations, keep the longest strip. Single triangles stay a triangle list.
+struct Stripped { std::vector<std::vector<uint32_t>> strips; std::vector<uint32_t> tris; };
+Stripped stripify(const std::vector<uint32_t>& tri) {
+    Stripped out;
+    size_t nt = tri.size() / 3;
+    std::map<std::pair<uint32_t, uint32_t>, std::vector<uint32_t>> edge;  // directed edge -> triangles
+    for (uint32_t t = 0; t < nt; ++t)
+        for (int e = 0; e < 3; ++e) edge[{tri[3 * t + e], tri[3 * t + (e + 1) % 3]}].push_back(t);
+    std::vector<char> used(nt, 0);
+    auto third = [&](uint32_t t, uint32_t p, uint32_t q) {  // vertex after directed edge p->q in t
+        for (int e = 0; e < 3; ++e)
+            if (tri[3 * t + e] == p && tri[3 * t + (e + 1) % 3] == q) return int64_t(tri[3 * t + (e + 2) % 3]);
+        return int64_t(-1);
+    };
+    auto findTri = [&](uint32_t p, uint32_t q, const std::vector<char>& mark) -> int64_t {
+        auto it = edge.find({p, q});
+        if (it == edge.end()) return -1;
+        for (uint32_t t : it->second) if (!used[t] && !mark[t]) return t;
+        return -1;
+    };
+    auto freeNeighbours = [&](uint32_t t) {
+        int n = 0;
+        for (int e = 0; e < 3; ++e) {
+            auto it = edge.find({tri[3 * t + (e + 1) % 3], tri[3 * t + e]});
+            if (it != edge.end()) for (uint32_t u : it->second) if (!used[u] && u != t) { ++n; break; }
+        }
+        return n;
+    };
+    std::vector<char> mark(nt, 0);
+    auto grow = [&](uint32_t t, int rot, std::vector<uint32_t>& s, std::vector<uint32_t>& ts) {
+        s = {tri[3 * t + rot], tri[3 * t + (rot + 1) % 3], tri[3 * t + (rot + 2) % 3]};
+        ts = {t};
+        mark[t] = 1;
+        while (s.size() < 65535) {
+            size_t k = s.size() - 2;  // index of the next triangle
+            uint32_t a = s[k], b = s[k + 1];
+            int64_t n = (k % 2 == 0) ? findTri(a, b, mark) : findTri(b, a, mark);
+            if (n < 0) break;
+            int64_t x = (k % 2 == 0) ? third(uint32_t(n), a, b) : third(uint32_t(n), b, a);
+            if (x < 0) break;
+            s.push_back(uint32_t(x));
+            ts.push_back(uint32_t(n));
+            mark[n] = 1;
+        }
+        for (uint32_t u : ts) mark[u] = 0;
+    };
+    for (;;) {
+        int64_t start = -1;
+        int best = 4;
+        for (uint32_t t = 0; t < nt; ++t)
+            if (!used[t]) { int f = freeNeighbours(t); if (f < best) { best = f; start = t; if (f == 0) break; } }
+        if (start < 0) break;
+        std::vector<uint32_t> bs, bt, s, ts;
+        for (int r = 0; r < 3; ++r) {
+            grow(uint32_t(start), r, s, ts);
+            if (s.size() > bs.size()) { bs = s; bt = ts; }
+        }
+        for (uint32_t u : bt) used[u] = 1;
+        if (bs.size() == 3) out.tris.insert(out.tris.end(), bs.begin(), bs.end());
+        else out.strips.push_back(std::move(bs));
+    }
+    return out;
+}
+
 // Reference evaluation of a decompiled program (same semantics as Program::glsl)
 struct EvalIn { std::map<int, Vec4> tex; Vec4 ras0, ras1; };
 Vec4 evalProgram(const tev::Program& p, const Material* mat, const EvalIn& in, const MaterialState* mst = nullptr) {
@@ -610,7 +679,20 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
             o.material = me.material >= 0 ? matIndex[me.material] : defaultMat;
             o.hasColor = me.hasColor;
             o.visBone = me.ownerBone >= 0 ? me.ownerBone : 0;
-            Mat4 pre = me.preBone >= 0 ? me.preMatrix : Mat4();
+            // envelope meshes enter the skeleton's space through this matrix (sysdolphin);
+            // NW4R has no such per-mesh matrix, so it is baked at the exported pose
+            Mat4 pre = me.preBone >= 0 ? meshPreMatrix(m, me, rest) : Mat4();
+            if (me.preBone >= 0 && opt.animations) {
+                Pose ap;
+                float worst = 0;
+                for (const Animation& A : m.anims)
+                    for (float f : {0.f, A.frameCount * 0.5f}) {
+                        evaluatePose(m, &A, f, ap);
+                        Mat4 q = meshPreMatrix(m, me, ap);
+                        for (int k = 0; k < 16; ++k) worst = std::max(worst, std::fabs(q.m[k] - pre.m[k]));
+                    }
+                if (worst > 1e-3f) rep.warnings.push_back("mesh " + me.name + ": its envelope space moves during animations; baked at the rest pose");
+            }
             std::vector<Mat4> mv(me.verts.size());  // source vertex -> exported array space
             for (size_t vi = 0; vi < me.verts.size(); ++vi) {
                 const Vertex& v = me.verts[vi];
@@ -703,6 +785,36 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
             if (sm) {
                 // material-level cull taken from the first mesh using it
                 if (om.cull == 2 && me.cull != 1) om.cull = me.cull == 0 ? 0 : me.cull == 2 ? 1 : me.cull == 3 ? 3 : 2;
+            }
+            if (opt.triStrip) {
+                // Identical vertices (position, normal, colour, UVs, morph targets and
+                // bone all equal) are merged so strips can run across them; the arrays
+                // keep one copy of each.
+                std::map<std::vector<uint32_t>, uint32_t> seen;
+                auto bitsOf = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; };
+                std::vector<uint32_t> remap(o.v.size());
+                std::vector<size_t> keep;
+                for (size_t vi = 0; vi < o.v.size(); ++vi) {
+                    const OutVertex& v = o.v[vi];
+                    std::vector<uint32_t> k = {uint32_t(v.node)};
+                    for (int c = 0; c < 3; ++c) { k.push_back(bitsOf(v.pos[c])); k.push_back(bitsOf(v.nrm[c])); }
+                    if (o.hasColor) for (int c = 0; c < 4; ++c) k.push_back(bitsOf(v.color[c]));
+                    for (auto& set : o.uvSets) if (!set.empty()) { k.push_back(bitsOf(set[vi].x)); k.push_back(bitsOf(set[vi].y)); }
+                    for (size_t t = 0; t < o.morphPos.size(); ++t)
+                        for (int c = 0; c < 3; ++c) { k.push_back(bitsOf(o.morphPos[t][vi][c])); k.push_back(bitsOf(o.morphNrm[t][vi][c])); }
+                    auto [it, fresh] = seen.emplace(k, uint32_t(keep.size()));
+                    if (fresh) keep.push_back(vi);
+                    remap[vi] = it->second;
+                }
+                if (keep.size() < o.v.size()) {
+                    rep.weldedVertices += int(o.v.size() - keep.size());
+                    auto pick = [&](auto& vec) { std::remove_reference_t<decltype(vec)> n; for (size_t vi : keep) n.push_back(vec[vi]); vec = std::move(n); };
+                    pick(o.v);
+                    for (auto& set : o.uvSets) if (!set.empty()) pick(set);
+                    for (auto& mp : o.morphPos) pick(mp);
+                    for (auto& mn : o.morphNrm) pick(mn);
+                    for (auto& t : o.tri) t = remap[t];
+                }
             }
             objs.push_back(std::move(o));
         }
@@ -1497,26 +1609,33 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
                 for (size_t i = 0; i < g.nodes.size(); ++i) { pb.u8(0x20); pb.u16(uint32_t(g.nodes[i])); pb.u8(0xB0); pb.u8(uint32_t(12 * i)); }
                 for (size_t i = 0; i < g.nodes.size(); ++i) { pb.u8(0x28); pb.u16(uint32_t(g.nodes[i])); pb.u8(0x84); pb.u8(uint32_t(9 * i)); }
             }
-            for (size_t s = 0; s < g.tri.size(); s += 3 * 21845) {
-                size_t cnt = std::min<size_t>(g.tri.size() - s, 3 * 21845);
-                pb.u8(0x90); pb.u16(uint32_t(cnt));
-                for (size_t k = 0; k < cnt; k += 3) {
-                    // GX front faces are clockwise in both games: keep the order
-                    for (int c : {0, 1, 2}) {
-                        uint32_t vi = g.tri[s + k + c];
-                        int slot = 0;
-                        if (weighted) {
-                            auto it = std::find(g.nodes.begin(), g.nodes.end(), o.v[vi].node);
-                            slot = int(it - g.nodes.begin());
-                            pb.u8(uint32_t(slot * 3));
-                            if (o.texMtx) for (size_t e = 0; e < o.envGens.size(); ++e) pb.u8(uint32_t(30 + slot * 3));
-                        }
-                        pb.u16(vi); pb.u16(vi);
-                        if (o.hasColor) pb.u16(vi);
-                        for (int u = 0; u < nUv; ++u) pb.u16(vi);
-                        ++facepoints;
-                    }
+            auto vert = [&](uint32_t vi) {
+                if (weighted) {
+                    auto it = std::find(g.nodes.begin(), g.nodes.end(), o.v[vi].node);
+                    int slot = int(it - g.nodes.begin());
+                    pb.u8(uint32_t(slot * 3));
+                    if (o.texMtx) for (size_t e = 0; e < o.envGens.size(); ++e) pb.u8(uint32_t(30 + slot * 3));
                 }
+                pb.u16(vi); pb.u16(vi);
+                if (o.hasColor) pb.u16(vi);
+                for (int u = 0; u < nUv; ++u) pb.u16(vi);
+                ++facepoints;
+            };
+            // GX front faces are clockwise in both games: the original order is kept
+            std::vector<uint32_t> list = g.tri;
+            if (opt.triStrip) {
+                Stripped st = stripify(g.tri);
+                for (auto& strip : st.strips) {
+                    pb.u8(0x98); pb.u16(uint32_t(strip.size()));
+                    for (uint32_t vi : strip) vert(vi);
+                    ++rep.strips;
+                }
+                list = std::move(st.tris);
+            }
+            for (size_t s = 0; s < list.size(); s += 3 * 21845) {
+                size_t cnt = std::min<size_t>(list.size() - s, 3 * 21845);
+                pb.u8(0x90); pb.u16(uint32_t(cnt));
+                for (size_t k = 0; k < cnt; ++k) vert(list[s + k]);
             }
         }
         pb.align(0x20);
@@ -1534,6 +1653,7 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
         fx.push_back({b.pos(), at, o.name}); b.u32(0);
         b.u32(uint32_t(oi));
         b.u32(uint32_t(facepoints)); b.u32(uint32_t(o.tri.size() / 3));
+        rep.facepoints += int(facepoints);
         b.u16(uint32_t(oa[oi].vtx)); b.u16(uint32_t(oa[oi].nrm));
         b.u16(uint32_t(o.hasColor ? oa[oi].clr : 0xFFFF)); b.u16(0xFFFF);
         int uu = 0;

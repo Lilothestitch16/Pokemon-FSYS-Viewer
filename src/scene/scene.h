@@ -153,7 +153,7 @@ struct Mesh {
     int material = -1;
     int ownerBone = -1;
     int preBone = -1;       // extra parent transform applied before skinning
-    Mat4 preMatrix;         // bind-time world matrix of preBone (set by computeBounds)
+    Mat4 preMatrix;         // rest-pose value of meshPreMatrix() (set by computeBounds)
     std::vector<Vertex> verts;
     std::vector<uint32_t> indices;  // triangle list
     std::vector<MorphTarget> morphs;
@@ -257,6 +257,13 @@ struct Pose {
 
 Mat4 boneLocal(const Bone& b, const Vec3& r, const Vec3& s, const Vec3& t, const Vec4* quat);
 void restPose(const Model& m, Pose& p);
+// Envelope meshes whose owner joint is not a skeleton root are moved into the
+// skeleton's space first (sysdolphin _HSD_mkEnvelopeModelNodeMtx): with x the
+// nearest ancestor-or-self joint flagged SKELETON / SKELETON_ROOT,
+//   x == owner        -> inverse(owner envelope matrix)  (= owner bind matrix)
+//   x is SKELETON_ROOT -> inverse(x world) * owner world  (current pose)
+//   otherwise          -> inverse(x world * x envelope) * owner world
+Mat4 meshPreMatrix(const Model& m, const Mesh& mesh, const Pose& p);
 // The bind ("T") pose the meshes were modelled in; false if the model has no
 // inverse bind matrices (then tPose() equals restPose()).
 bool hasTPose(const Model& m);

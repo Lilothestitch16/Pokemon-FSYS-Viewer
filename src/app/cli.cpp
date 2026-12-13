@@ -29,7 +29,7 @@ static void usage() {
         "  fsysview export <file> <out.glb|.obj> [--entry N] [--anim N --frame F] [--tpose]\n"
         "                                          glTF 2.0 (skeleton, skin, materials, textures, animations) or OBJ\n"
         "  fsysview brawl <file> <out.brres> [--entry N] [--name NAME] [--tpose] [--no-anims]\n"
-        "                  [--bone-prefix TEXT] [--material-prefix TEXT]\n"
+        "                  [--bone-prefix TEXT] [--material-prefix TEXT] [--tristrip]\n"
         "                  [--no-chr0] [--no-srt0] [--no-pat0] [--no-clr0] [--no-vis0] [--no-shp0] [--only chr0,srt0,...]\n"
         "                                          convert to Super Smash Bros. Brawl: MDL0 v9 (materials,\n"
         "                                          compiled TEV shaders), TEX0/PLT0, CHR0 v4, SRT0 v4,\n"
@@ -148,6 +148,7 @@ int runCli(const std::vector<std::string>& a) {
                 }
                 if (a[i] == "--name" && i + 1 < a.size()) bo.modelName = a[i + 1];
                 if (a[i] == "--bone-prefix" && i + 1 < a.size()) bo.bonePrefix = a[i + 1];
+                if (a[i] == "--tristrip") bo.triStrip = true;
                 if (a[i] == "--material-prefix" && i + 1 < a.size()) bo.materialPrefix = a[i + 1];
                 if (a[i] == "--tev-test" && i + 1 < a.size()) bo.tevTestPath = a[i + 1];
             }
@@ -155,6 +156,8 @@ int runCli(const std::vector<std::string>& a) {
             std::printf("wrote %s: MDL0 v9 (%d bones, %d objects, %d materials/shaders, up to %d TEV stages), "
                         "%d TEX0, %d PLT0, %d CHR0, %d SRT0, %d PAT0, %d CLR0, %d VIS0, %d SHP0\n", a[2].c_str(), r.bones,
                         r.objects, r.materials, r.maxStages, r.textures, r.palettes, r.chr0, r.srt0, r.pat0, r.clr0, r.vis0, r.shp0);
+            std::printf("  geometry: %d vertex indices sent%s\n", r.facepoints, bo.triStrip ? (", " + std::to_string(r.strips) + " triangle strips").c_str() : " (triangle lists)");
+            if (r.weldedVertices) std::printf("  %d identical vertices merged\n", r.weldedVertices);
             if (r.duplicateTextures) std::printf("  %d duplicate texture(s) merged\n", r.duplicateTextures);
             for (auto& w : r.warnings) std::printf("  warning: %s\n", w.c_str());
             return 0;

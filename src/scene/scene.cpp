@@ -162,12 +162,20 @@ bool hasTPose(const Model& m) {
 void tPose(const Model& m, Pose& p) {
     restPose(m, p);
     size_t n = m.bones.size();
+    // HSD (Colosseum / XD) envelope matrices are relative to the skeleton's
+    // frame (e.g. Lugia's hip joint with its 1.5x scale), not to the world: that
+    // frame is the rest-pose skin matrix of the first bound joint, and every bound
+    // joint is placed through it. PBR inverse binds are world-space.
+    Mat4 frame;
+    for (size_t i = 0; i < n; ++i)
+        if (m.bones[i].hasInvBind && m.bones[i].kind == BoneKind::HsdJoint) { frame = p.world[i] * m.bones[i].invBind; break; }
     for (size_t i = 0; i < n; ++i) {
         const Bone& b = m.bones[i];
         Mat4 w;
         bool bound = b.hasInvBind;
         if (bound) {
             w = b.invBind.inverse();
+            if (b.kind == BoneKind::HsdJoint) w = frame * w;
             bound = std::isfinite(w.m[0]) && std::isfinite(w.m[12]) && std::isfinite(w.m[15]);
         }
         if (!bound) w = b.parent >= 0 ? p.world[b.parent] * p.local[i] : p.local[i];
@@ -273,6 +281,7 @@ void skinMesh(const Model& m, const Mesh& mesh, const Pose& p, std::vector<Vec3>
         mf = v - i0;
     }
     bool havePre = mesh.preBone >= 0 && size_t(mesh.preBone) < p.world.size();
+    Mat4 pre = havePre ? meshPreMatrix(m, mesh, p) : Mat4();
     size_t nb = p.world.size();
     for (size_t i = 0; i < nv; ++i) {
         const Vertex& v = mesh.verts[i];
@@ -293,18 +302,30 @@ void skinMesh(const Model& m, const Mesh& mesh, const Pose& p, std::vector<Vec3>
             for (int k = 0; k < v.nInf; ++k)
                 if (size_t(v.bone[k]) < nb) M = M + p.skin[v.bone[k]] * v.weight[k];
         }
-        if (havePre) M = M * mesh.preMatrix;
+        if (havePre) M = M * pre;
         pos[i] = M.point(sp);
         nrm[i] = normalize(M.dir(sn));
     }
+}
+
+Mat4 meshPreMatrix(const Model& m, const Mesh& mesh, const Pose& p) {
+    int o = mesh.preBone;
+    if (o < 0 || size_t(o) >= m.bones.size() || size_t(o) >= p.world.size()) return Mat4();
+    const uint32_t SKELETON = 1u << 0, SKELETON_ROOT = 1u << 1;
+    int x = o;
+    while (x >= 0 && !(m.bones[x].flags & (SKELETON | SKELETON_ROOT))) x = m.bones[x].parent;
+    const Bone& ob = m.bones[o];
+    if (x < 0 || x == o) return ob.hasInvBind ? ob.invBind.inverse() : p.world[o];
+    if (m.bones[x].flags & SKELETON_ROOT) return p.world[x].inverse() * p.world[o];
+    Mat4 xe = m.bones[x].hasInvBind ? p.world[x] * m.bones[x].invBind : p.world[x];
+    return xe.inverse() * p.world[o];
 }
 
 void Model::computeBounds() {
     Pose p;
     restPose(*this, p);
     for (Mesh& me : meshes)
-        if (me.preBone >= 0 && size_t(me.preBone) < bones.size())
-            me.preMatrix = bones[me.preBone].hasInvBind ? bones[me.preBone].invBind.inverse() : p.world[me.preBone];
+        if (me.preBone >= 0 && size_t(me.preBone) < bones.size()) me.preMatrix = meshPreMatrix(*this, me, p);
     bboxMin = {FLT_MAX, FLT_MAX, FLT_MAX};
     bboxMax = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
     std::vector<Vec3> pos, nrm;

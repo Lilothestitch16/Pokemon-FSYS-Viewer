@@ -347,6 +347,7 @@ struct App {
                 ImGui::MenuItem("  SHP0 v3  morph targets", nullptr, &brawlOpt.shp0);
                 ImGui::EndDisabled();
                 ImGui::Separator();
+                ImGui::MenuItem("Triangle strips (tristripper)", nullptr, &brawlOpt.triStrip);
                 ImGui::SetNextItemWidth(160);
                 ImGui::InputTextWithHint("Bone name prefix", "e.g. gira_", bonePrefixBuf, sizeof bonePrefixBuf);
                 ImGui::SetNextItemWidth(160);

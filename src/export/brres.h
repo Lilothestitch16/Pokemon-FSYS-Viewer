@@ -25,6 +25,7 @@ struct BrresOptions {
     bool texturePatterns = true; // PAT0 for image-swap tracks
     std::string bonePrefix;      // prepended to every bone name (MDL0, CHR0, VIS0)
     std::string materialPrefix;  // prepended to every material (and its shader) name (MDL0, SRT0, PAT0, CLR0)
+    bool triStrip = false;       // build triangle strips (GX 0x98) instead of plain triangle lists
     bool tPose = false;          // MDL0 rest pose = T-pose (bind pose); bind and SRT then agree
     std::string tevTestPath;     // debug: write TEV test vectors (JSON) for validation
     bool skipHidden = true;      // drop meshes on hidden joints (HSD helper boxes)
@@ -33,7 +34,9 @@ struct BrresOptions {
 struct BrresReport {
     int bones = 0, objects = 0, materials = 0, shaders = 0, textures = 0, palettes = 0, chr0 = 0, pat0 = 0;
     int srt0 = 0, clr0 = 0, vis0 = 0, shp0 = 0;
-    int duplicateTextures = 0;  // images merged because their data was identical
+    int duplicateTextures = 0;
+    int strips = 0, facepoints = 0;  // primitives written
+    int weldedVertices = 0;          // identical vertices merged (tristrip option)  // images merged because their data was identical
     int maxStages = 0;
     std::vector<std::string> warnings;
 };
