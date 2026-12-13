@@ -233,3 +233,17 @@ Format knowledge cross-checked against:
 All three were checked against the actual game files.
 
 Third-party code: Dear ImGui (MIT), GLFW (zlib), glad (MIT/Apache-2.0), stb (public domain / MIT).
+
+## Preview
+
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/5f4c0d53-65ed-4703-b266-866f82dbf18a" />
+
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/180a313d-aec0-4d48-b0bc-68e826ff6264" />
+
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/8a24c2aa-e884-4219-99e5-ac509b5bc23b" />
+
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/eaa38fa2-6eb3-4ff2-a41c-8b318a194ef7" />
+
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/4ae44bb5-463a-4db0-a4de-faf945a35659" />
+
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/b3cdaba1-282d-4004-a1ad-4dd466523883" />
