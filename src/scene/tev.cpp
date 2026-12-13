@@ -423,7 +423,15 @@ Vec4 constValue(const Const& c, const Material& mat, const MaterialState* st) {
         case ConstId::Reg0A: return s(L ? L->tev.tev0.w : 0);
         case ConstId::Reg1: return L ? L->tev.tev1 : Vec4();
         case ConstId::Reg1A: return s(L ? L->tev.tev1.w : 0);
-        case ConstId::SdrEmission: return mat.sdr.emisColor;
+        case ConstId::SdrEmission: {
+            Vec4 e = mat.sdr.emisColor;
+            int s = mat.sdr.emisMap;  // PBR colour curves on the emission-map slot scale the glow
+            if (st && s >= 0 && size_t(s) < st->layers.size()) {
+                const Vec4& k = st->layers[s].color;
+                e = Vec4(e.x * k.x, e.y * k.y, e.z * k.z, e.w * k.w);
+            }
+            return e;
+        }
         case ConstId::One: return s(1);
     }
     return Vec4();
@@ -435,6 +443,11 @@ Mat4 texGenMatrix(const Program& p, const TexGen& g, const Material& mat, const 
     Mat4 M;
     if (mat.sdr.valid) {
         M = Mat4::scale({L.sdrScale.x, L.sdrScale.y, 1});
+        // PBR material curves scroll the UVs (eye atlases): uv' = scale * uv + translation
+        if (st && size_t(g.layer) < st->layers.size()) {
+            const Vec3& t = st->layers[g.layer].uvTrans;
+            M = Mat4::translate({t.x, t.y, 0}) * M;
+        }
     } else {
         // MakeTextureMtx (tobj.c): M = S * R * T
         Vec3 tr = L.trans, sc = L.scale, rt = L.rot;

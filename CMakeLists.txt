@@ -31,6 +31,7 @@ add_library(fsyscore STATIC
   src/scene/document.cpp
   src/scene/tev.cpp
   src/export/exporters.cpp
+  src/export/brres.cpp
 )
 target_include_directories(fsyscore PUBLIC src ${TP}/stb)
 

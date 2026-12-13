@@ -151,6 +151,37 @@ void restPose(const Model& m, Pose& p) {
     baseMaterials(m, p);
 }
 
+bool hasTPose(const Model& m) {
+    for (const Bone& b : m.bones) if (b.hasInvBind) return true;
+    return false;
+}
+
+// T-pose: the pose the meshes were skinned in. Bones with an inverse bind
+// matrix sit exactly at its inverse; every other bone (effect points,
+// controllers, helpers) keeps its rest offset from its parent.
+void tPose(const Model& m, Pose& p) {
+    restPose(m, p);
+    size_t n = m.bones.size();
+    for (size_t i = 0; i < n; ++i) {
+        const Bone& b = m.bones[i];
+        Mat4 w;
+        bool bound = b.hasInvBind;
+        if (bound) {
+            w = b.invBind.inverse();
+            bound = std::isfinite(w.m[0]) && std::isfinite(w.m[12]) && std::isfinite(w.m[15]);
+        }
+        if (!bound) w = b.parent >= 0 ? p.world[b.parent] * p.local[i] : p.local[i];
+        for (int r = 0; r < 3; ++r) w.at(3, r) = 0;  // exact affine bottom row
+        w.at(3, 3) = 1;
+        p.world[i] = w;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const Bone& b = m.bones[i];
+        if (b.parent >= 0) p.local[i] = p.world[b.parent].inverse() * p.world[i];
+        p.skin[i] = b.hasInvBind ? p.world[i] * b.invBind : p.world[i];
+    }
+}
+
 void evaluatePose(const Model& m, const Animation* anim, float frame, Pose& p) {
     if (!anim) { restPose(m, p); return; }
     size_t n = m.bones.size();
@@ -216,6 +247,8 @@ void evaluatePose(const Model& m, const Animation* anim, float frame, Pose& p) {
                 case TC_TRAU: l.uvTrans.x = v; break; case TC_TRAV: l.uvTrans.y = v; break;
                 case TC_SCAU: l.uvScale.x = v; break; case TC_SCAV: l.uvScale.y = v; break;
                 case TC_ROTX: l.uvRot.x = v; break; case TC_ROTY: l.uvRot.y = v; break; case TC_ROTZ: l.uvRot.z = v; break;
+                case TC_COLR: l.color.x = v; break; case TC_COLG: l.color.y = v; break;
+                case TC_COLB: l.color.z = v; break; case TC_COLA: l.color.w = v; break;
             }
         }
     }

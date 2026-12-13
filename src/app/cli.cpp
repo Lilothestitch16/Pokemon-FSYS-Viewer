@@ -7,6 +7,7 @@
 #include <iostream>
 
 #include "app.h"
+#include "export/brres.h"
 #include "export/exporters.h"
 #include "formats/gxtexture.h"
 #include "scene/document.h"
@@ -25,8 +26,13 @@ static void usage() {
         "  fsysview info <file> [-v]               summary (-v: textures, materials, meshes, anims, bones)\n"
         "  fsysview extract <file> <dir>           write decompressed archive entries\n"
         "  fsysview textures <file> <dir>          export every texture as PNG\n"
-        "  fsysview export <file> <out.glb|.obj> [--entry N] [--anim N --frame F]\n"
+        "  fsysview export <file> <out.glb|.obj> [--entry N] [--anim N --frame F] [--tpose]\n"
         "                                          glTF 2.0 (skeleton, skin, materials, textures, animations) or OBJ\n"
+        "  fsysview brawl <file> <out.brres> [--entry N] [--name NAME] [--tpose] [--no-anims]\n"
+        "                  [--no-chr0] [--no-srt0] [--no-pat0] [--no-clr0] [--no-vis0] [--no-shp0] [--only chr0,srt0,...]\n"
+        "                                          convert to Super Smash Bros. Brawl: MDL0 v9 (materials,\n"
+        "                                          compiled TEV shaders), TEX0/PLT0, CHR0 v4, SRT0 v4,\n"
+        "                                          PAT0 v3, CLR0 v3, VIS0 v3, SHP0 v3\n"
         "  fsysview replace-texture <file> <entry> <texture#> <image.png> <out>\n"
         "                                          re-encode a PNG into the texture's GX format (mips rebuilt,\n"
         "                                          palette regenerated unless --keep-palette)\n"
@@ -37,7 +43,7 @@ static void usage() {
         "  fsysview repack <file> <out>            rebuild/recompress the archive (round-trip test)\n"
 #ifdef FSYSVIEW_GUI
         "  fsysview render <file> <out.png> [--entry N] [--anim N] [--frame F] [--size W H]\n"
-        "                  [--yaw D] [--pitch D] [--shiny] [--skeleton] [--wire]\n"
+        "                  [--yaw D] [--pitch D] [--shiny] [--skeleton] [--wire] [--tpose]\n"
 #endif
     );
 }
@@ -56,6 +62,8 @@ int runCli(const std::vector<std::string>& a) {
         auto need = [&](size_t n) { if (a.size() < n) { usage(); throw FormatError("missing arguments"); } };
         int entry = -1, anim = -1;
         float frame = 0;
+        bool tpose = false;
+        for (auto& s_ : a) if (s_ == "--tpose") tpose = true;
         for (size_t i = 1; i + 1 < a.size(); ++i) {
             if (a[i] == "--entry") entry = std::stoi(a[i + 1]);
             if (a[i] == "--anim") anim = std::stoi(a[i + 1]);
@@ -109,11 +117,42 @@ int runCli(const std::vector<std::string>& a) {
             std::string ext = fs::path(out).extension().string();
             if (ext == ".obj") {
                 const Animation* an = anim >= 0 && size_t(anim) < m.anims.size() ? &m.anims[anim] : nullptr;
-                exportObj(m, out, an, frame);
+                exportObj(m, out, an, frame, tpose);
             } else {
-                exportGltf(m, out, true);
+                exportGltf(m, out, true, tpose);
             }
             std::printf("exported entry %d (%s) to %s\n", e, m.name.c_str(), out.c_str());
+            return 0;
+        }
+        if (cmd == "brawl") {
+            need(3);
+            auto d = Document::open(a[1]);
+            int e = pickEntry(*d, entry);
+            if (e < 0 || !d->models[e].model) throw FormatError("no model entry");
+            BrresOptions bo;
+            bo.tPose = tpose;
+            for (size_t i = 3; i < a.size(); ++i) {
+                if (a[i] == "--no-anims") bo.animations = false;
+                if (a[i] == "--no-chr0") bo.chr0 = false;
+                if (a[i] == "--no-srt0") bo.srt0 = false;
+                if (a[i] == "--no-pat0") bo.texturePatterns = false;
+                if (a[i] == "--no-clr0") bo.clr0 = false;
+                if (a[i] == "--no-vis0") bo.vis0 = false;
+                if (a[i] == "--no-shp0") bo.shp0 = false;
+                if (a[i] == "--only" && i + 1 < a.size()) {  // e.g. --only chr0,srt0
+                    const std::string& l = a[i + 1];
+                    auto has = [&](const char* k) { return l.find(k) != std::string::npos; };
+                    bo.chr0 = has("chr0"); bo.srt0 = has("srt0"); bo.texturePatterns = has("pat0");
+                    bo.clr0 = has("clr0"); bo.vis0 = has("vis0"); bo.shp0 = has("shp0");
+                }
+                if (a[i] == "--name" && i + 1 < a.size()) bo.modelName = a[i + 1];
+                if (a[i] == "--tev-test" && i + 1 < a.size()) bo.tevTestPath = a[i + 1];
+            }
+            BrresReport r = exportBrres(*d->models[e].model, d->entryData(e), a[2], bo);
+            std::printf("wrote %s: MDL0 v9 (%d bones, %d objects, %d materials/shaders, up to %d TEV stages), "
+                        "%d TEX0, %d PLT0, %d CHR0, %d SRT0, %d PAT0, %d CLR0, %d VIS0, %d SHP0\n", a[2].c_str(), r.bones,
+                        r.objects, r.materials, r.maxStages, r.textures, r.palettes, r.chr0, r.srt0, r.pat0, r.clr0, r.vis0, r.shp0);
+            for (auto& w : r.warnings) std::printf("  warning: %s\n", w.c_str());
             return 0;
         }
         if (cmd == "replace-texture") {
@@ -177,7 +216,7 @@ int runCli(const std::vector<std::string>& a) {
         if (cmd == "render") {
             need(3);
             RenderOptions o;
-            o.entry = entry; o.anim = anim; o.frame = frame;
+            o.entry = entry; o.anim = anim; o.frame = frame; o.tpose = tpose;
             for (size_t i = 3; i < a.size(); ++i) {
                 if (a[i] == "--size" && i + 2 < a.size()) { o.width = std::stoi(a[i + 1]); o.height = std::stoi(a[i + 2]); }
                 if (a[i] == "--yaw" && i + 1 < a.size()) o.yaw = std::stof(a[i + 1]);

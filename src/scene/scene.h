@@ -198,7 +198,8 @@ struct Curve {
 struct BoneTrack { int bone = -1; std::vector<Curve> curves; };
 
 // HSD texture-animation (blinking eyes, scrolling UVs)
-enum TexChannel { TC_TIMG = 1, TC_TRAU, TC_TRAV, TC_SCAU, TC_SCAV, TC_ROTX, TC_ROTY, TC_ROTZ, TC_BLEND };
+// TC_COLR..TC_COLA: per-layer colour (PBR material curves; for the emission map it scales the emission colour)
+enum TexChannel { TC_TIMG = 1, TC_TRAU, TC_TRAV, TC_SCAU, TC_SCAV, TC_ROTX, TC_ROTY, TC_ROTZ, TC_BLEND, TC_COLR, TC_COLG, TC_COLB, TC_COLA };
 struct TexTrack {
     int material = -1, layer = -1;
     std::vector<int> images;  // image indices for TIMG
@@ -245,7 +246,7 @@ struct Model {
 };
 
 // ------------------------------------------------------------- pose / skinning
-struct LayerState { int image = -1; Vec3 uvTrans, uvScale{1, 1, 1}, uvRot; bool animated = false; };
+struct LayerState { int image = -1; Vec3 uvTrans, uvScale{1, 1, 1}, uvRot; Vec4 color{1, 1, 1, 1}; bool animated = false; };
 struct MaterialState { Vec4 ambient, diffuse, specular; float alpha = 1; std::vector<LayerState> layers; };
 
 struct Pose {
@@ -256,6 +257,10 @@ struct Pose {
 
 Mat4 boneLocal(const Bone& b, const Vec3& r, const Vec3& s, const Vec3& t, const Vec4* quat);
 void restPose(const Model& m, Pose& p);
+// The bind ("T") pose the meshes were modelled in; false if the model has no
+// inverse bind matrices (then tPose() equals restPose()).
+bool hasTPose(const Model& m);
+void tPose(const Model& m, Pose& p);
 void evaluatePose(const Model& m, const Animation* anim, float frame, Pose& p);
 void skinMesh(const Model& m, const Mesh& mesh, const Pose& p, std::vector<Vec3>& pos, std::vector<Vec3>& nrm);
 

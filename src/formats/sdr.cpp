@@ -172,6 +172,7 @@ struct SdrLoader {
             addF(M.fields, "Specular slots", FieldType::Hex32, mt + 0x74, "bytes: mask slot, mask slot, env slot, env slot (FF = none)");
         }
         int idx = int(m.materials.size());
+        if (inRange(b, mt, 0x88) && ptr(mt + 0x84)) matAnimNodes.push_back({idx, ptr(mt + 0x84)});
         m.materials.push_back(std::move(M));
         matIndex[mt] = idx;
         return idx;
@@ -399,6 +400,94 @@ struct SdrLoader {
         }
     }
 
+    // Keyframes of one component of an SDR curve record (values, Hermite keys or a sampled track).
+    void fillKeys(Curve& cv, int type, float scale, size_t kf, int c, int ncomp, float fps) {
+        size_t vals = ptr(kf), ders = ptr(kf + 4);
+        int nvals = rd16(b, kf + 8);
+        size_t keys = ptr(kf + 0x10);
+        int nkeys = rd16(b, kf + 0x14);
+        int rate = rd16(b, kf + 0x16) & 0xFF;
+                        if (nkeys > 0 && keys) {
+                            for (int k = 0; k < nkeys; ++k) {
+                                size_t ko = keys + size_t(k) * 0x0C;
+                                Key key;
+                                key.op = std::min<int>(2, rd16(b, ko));
+                                int vi = rd16(b, ko + 2);
+                                size_t where = SIZE_MAX;
+                                key.value = readVal(type, vals, size_t(vi), size_t(c), ncomp, &where) / scale;
+                                if (ders) {
+                                    int dl = rd16(b, ko + 4), dr = rd16(b, ko + 6);
+                                    if (ncomp > 1) {
+                                        key.tanIn = rdf(b, ders + (size_t(dl) * ncomp + c) * 4);
+                                        key.tanOut = rdf(b, ders + (size_t(dr) * ncomp + c) * 4);
+                                    } else {
+                                        key.tanIn = rdf(b, ders + size_t(dl) * 4);
+                                        key.tanOut = rdf(b, ders + size_t(dr) * 4);
+                                    }
+                                }
+                                key.frame = rdf(b, ko + 8) * fps;
+                                cv.keys.push_back(key);
+                                cv.valueOffsets.push_back(where);
+                            }
+                        } else if (nvals > 0 && vals && rate > 0) {
+                            for (int k = 0; k < nvals; ++k) {
+                                Key key;
+                                key.op = 0;  // sampled ("baked") tracks hold each sample (constant), as in the reference importer
+                                size_t where = SIZE_MAX;
+                                key.value = readVal(type, vals, size_t(k), size_t(c), ncomp, &where) / scale;
+                                key.frame = (0.5f + float(k - 1)) / float(rate) * fps;
+                                cv.keys.push_back(key);
+                                cv.valueOffsets.push_back(where);
+                            }
+                        }
+    }
+
+    // PBR material curves (material +0x84): a linked list of per-action nodes
+    // {u16 action, u16 count, curve records, f32, next}. Record bytes: [1] target
+    // (0x14 texture translation, 0x1B texture-slot colour), [2] axis (1..3),
+    // [3] texture slot, [6] value type, [7] fixed-point exponent, [8] keyframes.
+    std::vector<std::pair<int, size_t>> matAnimNodes;  // (material, first node)
+    void loadMaterialAnims(int skelActions) {
+        for (auto& [mi, first] : matAnimNodes) {
+            int guard = 0;
+            for (size_t e = first; e && guard < 512; e = ptr(e + 0x0C), ++guard) {
+                int action = rd16(b, e), nfc = rd16(b, e + 2);
+                size_t list = ptr(e + 4);
+                if (action >= skelActions || !list) continue;
+                Animation& A = m.anims[animBase + action];
+                for (int i = 0; i < nfc; ++i) {
+                    size_t f = list + size_t(i) * 0x10;
+                    int target = rd8(b, f + 1), axis = rd8(b, f + 2), slot = rd8(b, f + 3), type = rd8(b, f + 6), ex = rd8(b, f + 7);
+                    size_t kf = ptr(f + 8);
+                    int chn = 0;
+                    if (target == 0x14 && axis == 1) chn = TC_TRAU;
+                    else if (target == 0x14 && axis == 2) chn = TC_TRAV;
+                    else if (target == 0x1B && axis >= 1 && axis <= 4) chn = TC_COLR + axis - 1;
+                    if (!chn || !kf || slot >= int(m.materials[mi].layers.size())) {
+                        m.notes.push_back("material curve not decoded: target 0x" + std::to_string(target) + " axis " + std::to_string(axis));
+                        continue;
+                    }
+                    bool isFloat = type == 0 || type == 2;
+                    float scale = isFloat ? 1.f : float(1u << ex);
+                    if (chn >= TC_COLR) scale *= 255.f;  // u8 colour -> 0..1
+                    Curve cv;
+                    cv.kind = CurveKind::SdrHermite;
+                    cv.channel = chn;
+                    cv.valueFormat = type;
+                    cv.valueScale = scale;
+                    static const char* names[] = {"", "image", "U", "V", "", "", "", "", "", "", "R", "G", "B", "A"};
+                    cv.desc = m.materials[mi].name + ".slot" + std::to_string(slot) + "." + (chn < 14 ? names[chn] : "?");
+                    fillKeys(cv, type, scale, kf, 0, 1, A.fps);
+                    if (cv.keys.empty()) continue;  // (material curves never lengthen the action)
+                    TexTrack* tt = nullptr;
+                    for (auto& t : A.texs) if (t.material == mi && t.layer == slot) tt = &t;
+                    if (!tt) { A.texs.push_back(TexTrack()); tt = &A.texs.back(); tt->material = mi; tt->layer = slot; }
+                    tt->curves.push_back({chn, std::move(cv)});
+                }
+            }
+        }
+    }
+
     void loadAnims(int skelActions) {
         for (auto& an : animNodes) {
             int guard = 0;
@@ -418,11 +507,6 @@ struct SdrLoader {
                     int ncomp = type == 2 ? 4 : axis == 0 ? 3 : 1;
                     bool isFloat = type == 0 || type == 2;
                     float scale = isFloat ? 1.f : float(1u << ex);
-                    size_t vals = ptr(kf), ders = ptr(kf + 4);
-                    int nvals = rd16(b, kf + 8);
-                    size_t keys = ptr(kf + 0x10);
-                    int nkeys = rd16(b, kf + 0x14);
-                    int rate = rd16(b, kf + 0x16) & 0xFF;
                     for (int c = 0; c < ncomp; ++c) {
                         Curve cv;
                         cv.kind = CurveKind::SdrHermite;
@@ -436,39 +520,7 @@ struct SdrLoader {
                         cv.valueFormat = type;
                         cv.valueScale = scale;
                         cv.desc = m.bones[an.bone].name + "." + channelName(cv.channel);
-                        if (nkeys > 0 && keys) {
-                            for (int k = 0; k < nkeys; ++k) {
-                                size_t ko = keys + size_t(k) * 0x0C;
-                                Key key;
-                                key.op = std::min<int>(2, rd16(b, ko));
-                                int vi = rd16(b, ko + 2);
-                                size_t where = SIZE_MAX;
-                                key.value = readVal(type, vals, size_t(vi), size_t(c), ncomp, &where) / scale;
-                                if (ders) {
-                                    int dl = rd16(b, ko + 4), dr = rd16(b, ko + 6);
-                                    if (ncomp > 1) {
-                                        key.tanIn = rdf(b, ders + (size_t(dl) * ncomp + c) * 4);
-                                        key.tanOut = rdf(b, ders + (size_t(dr) * ncomp + c) * 4);
-                                    } else {
-                                        key.tanIn = rdf(b, ders + size_t(dl) * 4);
-                                        key.tanOut = rdf(b, ders + size_t(dr) * 4);
-                                    }
-                                }
-                                key.frame = rdf(b, ko + 8) * A.fps;
-                                cv.keys.push_back(key);
-                                cv.valueOffsets.push_back(where);
-                            }
-                        } else if (nvals > 0 && vals && rate > 0) {
-                            for (int k = 0; k < nvals; ++k) {
-                                Key key;
-                                key.op = 1;
-                                size_t where = SIZE_MAX;
-                                key.value = readVal(type, vals, size_t(k), size_t(c), ncomp, &where) / scale;
-                                key.frame = (0.5f + float(k - 1)) / float(rate) * A.fps;
-                                cv.keys.push_back(key);
-                                cv.valueOffsets.push_back(where);
-                            }
-                        }
+                        fillKeys(cv, type, scale, kf, c, ncomp, A.fps);
                         if (!cv.keys.empty()) {
                             A.frameCount = std::max(A.frameCount, cv.keys.back().frame);
                             bt.curves.push_back(std::move(cv));
@@ -526,6 +578,7 @@ struct SdrLoader {
                 catch (const std::exception& e) { m.notes.push_back(std::string("mesh parse error: ") + e.what()); }
             }
             loadAnims(nActions);
+            if (s == 0) loadMaterialAnims(nActions);  // material curves are indexed by the first skeleton's actions
             for (size_t a = animBase; a < m.anims.size(); ++a) {
                 float len = rdf(b, m.anims[a].srcOffset + 8) * m.anims[a].fps;
                 if (std::isfinite(len) && len > m.anims[a].frameCount) m.anims[a].frameCount = len;

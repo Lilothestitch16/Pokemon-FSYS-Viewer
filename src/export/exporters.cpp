@@ -31,7 +31,7 @@ int exportTextures(const Model& m, const std::string& dir, const std::string& pr
     return n;
 }
 
-void exportObj(const Model& m, const std::string& objPath, const Animation* anim, float frame) {
+void exportObj(const Model& m, const std::string& objPath, const Animation* anim, float frame, bool tpose) {
     fs::path p(objPath);
     fs::path dir = p.parent_path().empty() ? fs::path(".") : p.parent_path();
     fs::create_directories(dir);
@@ -40,7 +40,8 @@ void exportObj(const Model& m, const std::string& objPath, const Animation* anim
     exportTextures(m, (dir / (base + "_textures")).string());
 
     Pose pose;
-    evaluatePose(m, anim, frame, pose);
+    if (tpose) tPose(m, pose);
+    else evaluatePose(m, anim, frame, pose);
     std::ofstream obj(objPath), mtl((dir / mtlName).string());
     if (!obj || !mtl) throw FormatError("cannot write " + objPath);
     obj << "# exported by fsysview from " << m.name << "\nmtllib " << mtlName << "\n";
@@ -151,10 +152,12 @@ std::string jsonStr(const std::string& s) {
 int wrapGl(int w) { return w == 0 ? 33071 : w == 2 ? 33648 : 10497; }
 }  // namespace
 
-void exportGltf(const Model& m, const std::string& glbPath, bool withAnimations) {
+void exportGltf(const Model& m, const std::string& glbPath, bool withAnimations, bool tpose) {
     Glb g;
-    Pose rest;
+    Pose rest, bind;
     restPose(m, rest);
+    tPose(m, bind);  // skin binding: the pose the meshes were modelled in
+    const Pose& nodePose = tpose ? bind : rest;
     std::ostringstream nodes, meshes, mats, texs, imgs, samplers, anims;
     for (auto* o : {&nodes, &meshes, &mats, &texs, &imgs, &samplers, &anims}) o->precision(9);
     size_t nb = m.bones.size();
@@ -197,7 +200,7 @@ void exportGltf(const Model& m, const std::string& glbPath, bool withAnimations)
     for (size_t i = 0; i < nb; ++i) {
         Vec3 t, s;
         Vec4 q;
-        decompose(rest.local[i], t, q, s);
+        decompose(nodePose.local[i], t, q, s);
         if (i) nodes << ",";
         nodes << "{\"name\":" << jsonStr(m.bones[i].name) << ",\"translation\":[" << t.x << "," << t.y << "," << t.z
               << "],\"rotation\":[" << q.x << "," << q.y << "," << q.z << "," << q.w << "],\"scale\":[" << s.x << ","
@@ -214,7 +217,7 @@ void exportGltf(const Model& m, const std::string& glbPath, bool withAnimations)
     if (nb) {
         std::vector<float> ibm;
         for (size_t i = 0; i < nb; ++i) {
-            Mat4 inv = rest.world[i].inverse();
+            Mat4 inv = bind.world[i].inverse();
             inv.at(3, 0) = inv.at(3, 1) = inv.at(3, 2) = 0.f;  // exact affine bottom row
             inv.at(3, 3) = 1.f;
             ibm.insert(ibm.end(), inv.m, inv.m + 16);
@@ -228,7 +231,7 @@ void exportGltf(const Model& m, const std::string& glbPath, bool withAnimations)
     for (size_t mi = 0; mi < m.meshes.size(); ++mi) {
         const Mesh& me = m.meshes[mi];
         if (me.indices.empty()) continue;
-        skinMesh(m, me, rest, pos, nrm);
+        skinMesh(m, me, bind, pos, nrm);
         std::vector<float> P, N, T0, T1, C;
         std::vector<uint16_t> J;
         std::vector<float> W;
@@ -283,6 +286,7 @@ void exportGltf(const Model& m, const std::string& glbPath, bool withAnimations)
             for (int f = 0; f <= frames; ++f) times.push_back(f / a.fps);
             std::vector<char> animated(nb, 0);
             for (auto& t : a.bones) if (t.bone >= 0) animated[t.bone] = 1;
+            if (tpose) std::fill(animated.begin(), animated.end(), 1);  // other bones would hold the T-pose
             std::map<int, std::vector<float>> T, R, S;
             Pose p;
             for (int f = 0; f <= frames; ++f) {

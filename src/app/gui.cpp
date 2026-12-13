@@ -13,6 +13,7 @@
 #include <unordered_map>
 
 #include "app.h"
+#include "export/brres.h"
 #include "export/exporters.h"
 #include "formats/gxtexture.h"
 #include "imgui.h"
@@ -39,9 +40,22 @@ struct Camera {
     }
     Mat4 view() const { return Mat4::lookAt(eye(), target, {0, 1, 0}); }
     Mat4 proj(float aspect) const { return Mat4::perspective(fov * kPi / 180.f, aspect, dist * 0.01f, dist * 20.f); }
-    void frame(const Model& m) {
-        Vec3 c = (m.bboxMin + m.bboxMax) * 0.5f;
-        float r = std::max(length(m.bboxMax - m.bboxMin) * 0.5f, 0.01f);
+    // frames the model's stored bounds, or the bounds of a given pose
+    void frame(const Model& m, const Pose* pose = nullptr) {
+        Vec3 mn = m.bboxMin, mx = m.bboxMax;
+        if (pose) {
+            Vec3 a(1e30f, 1e30f, 1e30f), b(-1e30f, -1e30f, -1e30f);
+            std::vector<Vec3> pos, nrm;
+            for (const Mesh& me : m.meshes) {
+                if (me.ownerBone >= 0 && m.bones[me.ownerBone].hidden) continue;
+                skinMesh(m, me, *pose, pos, nrm);
+                for (const Vec3& v : pos)
+                    for (int k = 0; k < 3; ++k) { a[k] = std::min(a[k], v[k]); b[k] = std::max(b[k], v[k]); }
+            }
+            if (a.x <= b.x) { mn = a; mx = b; }
+        }
+        Vec3 c = (mn + mx) * 0.5f;
+        float r = std::max(length(mx - mn) * 0.5f, 0.01f);
         target = c;
         dist = r / std::sin(fov * kPi / 360.f) * 1.05f;
     }
@@ -123,7 +137,7 @@ struct FileDialog {
     }
 };
 
-enum DialogPurpose { DP_OPEN = 1, DP_SAVEAS, DP_GLTF, DP_OBJ, DP_TEXDIR, DP_IMPORT_TEX, DP_EXPORT_TEX, DP_EXPORT_RAW, DP_IMPORT_RAW };
+enum DialogPurpose { DP_OPEN = 1, DP_SAVEAS, DP_GLTF, DP_OBJ, DP_TEXDIR, DP_IMPORT_TEX, DP_EXPORT_TEX, DP_EXPORT_RAW, DP_IMPORT_RAW, DP_BRRES };
 
 struct App {
     GLFWwindow* win = nullptr;
@@ -134,6 +148,8 @@ struct App {
     Camera cam;
     Pose pose;
     int anim = -1;
+    bool tposeOn = false;  // show the bind (T) pose
+    BrresOptions brawlOpt;  // which Brawl animation files to write
     float frame = 0;
     bool playing = true, loop = true;
     float speed = 1.f;
@@ -318,6 +334,22 @@ struct App {
                 dlg.show("Export glTF binary", true, DP_GLTF, fs::path(doc->path).parent_path().string(), model()->name + ".glb", ".glb");
             if (ImGui::MenuItem("Export OBJ (current pose)...", nullptr, false, hm))
                 dlg.show("Export Wavefront OBJ", true, DP_OBJ, fs::path(doc->path).parent_path().string(), model()->name + ".obj", ".obj");
+            if (ImGui::BeginMenu("Brawl export contents")) {
+                ImGui::PushItemFlag(ImGuiItemFlags_AutoClosePopups, false);
+                ImGui::MenuItem("Animations", nullptr, &brawlOpt.animations);
+                ImGui::BeginDisabled(!brawlOpt.animations);
+                ImGui::MenuItem("  CHR0 v4  bones", nullptr, &brawlOpt.chr0);
+                ImGui::MenuItem("  SRT0 v4  texture scroll / scale / rotation", nullptr, &brawlOpt.srt0);
+                ImGui::MenuItem("  PAT0 v3  texture swaps", nullptr, &brawlOpt.texturePatterns);
+                ImGui::MenuItem("  CLR0 v3  material colours", nullptr, &brawlOpt.clr0);
+                ImGui::MenuItem("  VIS0 v3  bone visibility", nullptr, &brawlOpt.vis0);
+                ImGui::MenuItem("  SHP0 v3  morph targets", nullptr, &brawlOpt.shp0);
+                ImGui::EndDisabled();
+                ImGui::PopItemFlag();
+                ImGui::EndMenu();
+            }
+            if (ImGui::MenuItem("Export Brawl BRRES (MDL0 v9 + animations)...", nullptr, false, hm))
+                dlg.show("Export Super Smash Bros. Brawl BRRES", true, DP_BRRES, fs::path(doc->path).parent_path().string(), model()->name + ".brres", ".brres");
             if (ImGui::MenuItem("Export all textures...", nullptr, false, hm))
                 dlg.show("Export textures into folder (type a folder name)", true, DP_TEXDIR, fs::path(doc->path).parent_path().string(), model()->name + "_textures", "");
             ImGui::Separator();
@@ -335,6 +367,7 @@ struct App {
             ImGui::MenuItem("Vertex colours", nullptr, &vs.vertexColors);
             ImGui::MenuItem("Wireframe", "W", &vs.wireframe);
             ImGui::MenuItem("Skeleton", "K", &vs.skeleton);
+            if (ImGui::MenuItem("T-pose", "P", tposeOn, model() && hasTPose(*model()))) tposeOn = !tposeOn;
             ImGui::MenuItem("Grid", "G", &vs.grid);
             ImGui::MenuItem("Bounding box", nullptr, &vs.bounds);
             ImGui::MenuItem("Backface culling", nullptr, &vs.cull);
@@ -756,15 +789,17 @@ struct App {
         Model* m = model();
         if (!m) { ImGui::TextDisabled("%s", status.c_str()); ImGui::End(); return; }
         ImGui::SetNextItemWidth(220);
-        const char* cur = anim >= 0 ? m->anims[anim].name.c_str() : "(rest pose)";
+        bool canT = hasTPose(*m);
+        const char* cur = tposeOn ? "(T-pose)" : anim >= 0 ? m->anims[anim].name.c_str() : "(rest pose)";
         if (ImGui::BeginCombo("##anim", cur)) {
-            if (ImGui::Selectable("(rest pose)", anim < 0)) anim = -1;
+            if (ImGui::Selectable("(rest pose)", !tposeOn && anim < 0)) { anim = -1; tposeOn = false; }
+            if (canT && ImGui::Selectable("(T-pose)", tposeOn)) tposeOn = true;
             for (size_t i = 0; i < m->anims.size(); ++i)
-                if (ImGui::Selectable((m->anims[i].name + "##" + std::to_string(i)).c_str(), anim == int(i))) { anim = int(i); frame = 0; }
+                if (ImGui::Selectable((m->anims[i].name + "##" + std::to_string(i)).c_str(), !tposeOn && anim == int(i))) { anim = int(i); frame = 0; tposeOn = false; }
             ImGui::EndCombo();
         }
         ImGui::SameLine();
-        if (ImGui::Button(playing ? "Pause" : "Play", ImVec2(60, 0))) playing = !playing;
+        if (ImGui::Button(playing ? "Pause" : "Play", ImVec2(60, 0))) { playing = !playing; if (playing) tposeOn = false; }
         ImGui::SameLine();
         if (ImGui::Button("|<")) frame = 0;
         ImGui::SameLine();
@@ -778,7 +813,8 @@ struct App {
         ImGui::SliderFloat("Speed", &speed, 0.05f, 4.f, "%.2fx", ImGuiSliderFlags_Logarithmic);
         float len = anim >= 0 ? m->anims[anim].frameCount : 0;
         ImGui::SetNextItemWidth(-1);
-        if (anim >= 0) ImGui::SliderFloat("##frame", &frame, 0, std::max(len, 1.f), "frame %.1f");
+        if (tposeOn) ImGui::TextDisabled("T-pose: the bind pose the meshes were modelled in (P to toggle)");
+        else if (anim >= 0) ImGui::SliderFloat("##frame", &frame, 0, std::max(len, 1.f), "frame %.1f");
         else ImGui::TextDisabled("Rest pose");
         ImGui::TextDisabled("%s", status.c_str());
         ImGui::End();
@@ -789,7 +825,7 @@ struct App {
         ImGui::Begin("Controls", &showHelp, ImGuiWindowFlags_AlwaysAutoResize);
         ImGui::BulletText("Left drag: orbit    Right/middle drag: pan    Wheel: zoom");
         ImGui::BulletText("F frame model, Space play/pause, Left/Right step frame");
-        ImGui::BulletText("T textures, L lighting, W wireframe, K skeleton, G grid, H shiny preview");
+        ImGui::BulletText("T textures, L lighting, W wireframe, K skeleton, G grid, H shiny preview, P T-pose");
         ImGui::BulletText("Ctrl+O open, Ctrl+S save, Ctrl+Z undo, Ctrl+Y redo");
         ImGui::BulletText("Drop .fsys / .pkx / .dat / .sdr files onto the window to open them");
         ImGui::BulletText("Every value edit patches the file in place; Save re-compresses the archive.");
@@ -804,8 +840,20 @@ struct App {
             switch (dlg.purpose) {
                 case DP_OPEN: load(p); break;
                 case DP_SAVEAS: saveTo(p); break;
-                case DP_GLTF: exportGltf(*m, p, true); setStatus("Exported " + p); break;
-                case DP_OBJ: exportObj(*m, p, anim >= 0 ? &m->anims[anim] : nullptr, frame); setStatus("Exported " + p); break;
+                case DP_GLTF: exportGltf(*m, p, true, tposeOn); setStatus("Exported " + p); break;
+                case DP_OBJ: exportObj(*m, p, anim >= 0 ? &m->anims[anim] : nullptr, frame, tposeOn); setStatus("Exported " + p); break;
+                case DP_BRRES: {
+                    BrresOptions bo = brawlOpt;
+                    bo.tPose = tposeOn;  // T-pose shown -> T-posed MDL0
+                    BrresReport r = exportBrres(*m, doc->entryData(entry), p, bo);
+                    char buf[256];
+                    std::snprintf(buf, sizeof buf, "Wrote %s: %d bones, %d objects, %d materials, %d TEX0, %d CHR0, %d SRT0, %d PAT0, %d CLR0, %d VIS0, %d SHP0%s",
+                                  p.c_str(), r.bones, r.objects, r.materials, r.textures, r.chr0, r.srt0, r.pat0, r.clr0, r.vis0, r.shp0,
+                                  r.warnings.empty() ? "" : " (see console for warnings)");
+                    for (auto& w : r.warnings) std::fprintf(stderr, "brres: %s\n", w.c_str());
+                    setStatus(buf);
+                    break;
+                }
                 case DP_TEXDIR: setStatus("Wrote " + std::to_string(exportTextures(*m, p)) + " textures to " + p); break;
                 case DP_EXPORT_TEX: {
                     const Image& im = m->images[selIdx];
@@ -850,7 +898,7 @@ struct App {
         if (ctrl && ImGui::IsKeyPressed(ImGuiKey_Z)) queue([this] { doUndo(false); }, true);
         if (ctrl && ImGui::IsKeyPressed(ImGuiKey_Y)) queue([this] { doUndo(true); }, true);
         if (ctrl) return;
-        if (ImGui::IsKeyPressed(ImGuiKey_F) && model()) cam.frame(*model());
+        if (ImGui::IsKeyPressed(ImGuiKey_F) && model()) cam.frame(*model(), tposeOn ? &pose : nullptr);
         if (ImGui::IsKeyPressed(ImGuiKey_Space)) playing = !playing;
         if (ImGui::IsKeyPressed(ImGuiKey_T)) vs.textures = !vs.textures;
         if (ImGui::IsKeyPressed(ImGuiKey_L)) vs.lighting = !vs.lighting;
@@ -858,6 +906,11 @@ struct App {
         if (ImGui::IsKeyPressed(ImGuiKey_K)) vs.skeleton = !vs.skeleton;
         if (ImGui::IsKeyPressed(ImGuiKey_G)) vs.grid = !vs.grid;
         if (ImGui::IsKeyPressed(ImGuiKey_H)) vs.shiny = !vs.shiny;
+        if (ImGui::IsKeyPressed(ImGuiKey_P) && model() && hasTPose(*model())) {
+            tposeOn = !tposeOn;
+            Pose tp;
+            if (tposeOn) { tPose(*model(), tp); cam.frame(*model(), &tp); } else cam.frame(*model());
+        }
         if (ImGui::IsKeyPressed(ImGuiKey_RightArrow)) { frame = std::floor(frame) + 1; playing = false; }
         if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) { frame = std::max(0.f, std::floor(frame) - 1); playing = false; }
     }
@@ -884,6 +937,7 @@ struct App {
         Model* m = model();
         if (!m) return;
         const Animation* a = anim >= 0 && anim < int(m->anims.size()) ? &m->anims[anim] : nullptr;
+        if (tposeOn) { tPose(*m, pose); return; }
         if (a && playing) {
             frame += dt * a->fps * speed;
             if (frame > a->frameCount) frame = loop && a->frameCount > 0 ? std::fmod(frame, a->frameCount) : a->frameCount;
@@ -1024,7 +1078,8 @@ int renderOffscreen(const std::string& file, const std::string& outPng, const Re
     cam.pitch = o.pitch;
     Pose pose;
     const Animation* a = o.anim >= 0 && o.anim < int(m.anims.size()) ? &m.anims[o.anim] : nullptr;
-    evaluatePose(m, a, o.frame, pose);
+    if (o.tpose) { tPose(m, pose); cam.frame(m, &pose); cam.yaw = o.yaw; cam.pitch = o.pitch; }
+    else evaluatePose(m, a, o.frame, pose);
     glViewport(0, 0, o.width, o.height);
     glClearColor(vs.bg[0], vs.bg[1], vs.bg[2], 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -1038,7 +1093,7 @@ int renderOffscreen(const std::string& file, const std::string& outPng, const Re
     glfwDestroyWindow(win);
     glfwTerminate();
     std::printf("%s %s (entry %d, %s, frame %.1f)\n", ok ? "rendered" : "FAILED", outPng.c_str(), e,
-                a ? a->name.c_str() : "rest pose", o.frame);
+                o.tpose ? "T-pose" : a ? a->name.c_str() : "rest pose", o.frame);
     return ok ? 0 : 1;
 }
 

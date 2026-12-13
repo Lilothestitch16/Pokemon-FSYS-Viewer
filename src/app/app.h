@@ -16,6 +16,7 @@ struct RenderOptions {
     bool shiny = false;
     bool skeleton = false;
     bool wireframe = false;
+    bool tpose = false;
 };
 int renderOffscreen(const std::string& file, const std::string& outPng, const RenderOptions& opt);
 #endif
