@@ -315,6 +315,28 @@ Program buildSdr(const Model& m, const Material& mat) {
         g.kind = mat.layers[l].coordType == COORD_REFLECTION ? CoordKind::Reflection : CoordKind::UV;
         p.texgens.push_back(g);
     }
+    // Unlit materials (shading flag bit 0 clear): texture * material ambient
+    // colour, alpha * material alpha; no lighting stage.
+    if (sd.valid && !mat.lighting) {
+        p.engine += ", unlit";
+        int ac = b.cnst(ConstId::MatAmbient), al = b.cnst(ConstId::MatAlpha);
+        int base = b.stage("unlit: slot 0 texture * material ambient colour, alpha * material alpha");
+        if (!mat.layers.empty()) {
+            b.S(base).tex = 0;
+            b.addColor(base, b.zero(), b.texc(), b.crgb(ac), b.zero());
+            b.addAlpha(base, b.zero(), b.texa(), b.cx(al), b.zero());
+        } else {
+            b.addColor(base, b.zero(), b.zero(), b.zero(), b.crgb(ac));
+            b.addAlpha(base, b.zero(), b.zero(), b.zero(), b.cx(al));
+        }
+        p.ras0 = RasMode::White;
+        p.root = base;
+        p.usesRas1 = false;
+        p.notes.push_back("Unlit SDR material (shading flags bit 0 clear): ambient colour only, blended by its alpha.");
+        (void)m;
+        finish(p);
+        return p;
+    }
     int dc = b.cnst(ConstId::MatDiffuse);
     // stage 0: base texture * material diffuse
     int base = b.stage("base: slot 0 texture * material diffuse");
@@ -330,7 +352,8 @@ Program buildSdr(const Model& m, const Material& mat) {
     int lit = b.stage("lighting: base * COLOR0 (material ambient + lights)");
     b.S(lit).ras = 0;
     b.addColor(lit, b.zero(), b.rgb(base), b.rasc(), b.zero());
-    b.addAlpha(lit, b.zero(), b.zero(), b.zero(), b.alpha(base));
+    if (sd.valid && mat.alpha < 0.999f) b.addAlpha(lit, b.zero(), b.alpha(base), b.cx(b.cnst(ConstId::MatAlpha)), b.zero());
+    else b.addAlpha(lit, b.zero(), b.zero(), b.zero(), b.alpha(base));
     int cur = lit;
     // specular layer: colour * mask(slot A alpha) * env(slot B) or * COLOR1
     if (sd.valid && (mat.specular.x + mat.specular.y + mat.specular.z) > 0.f) {
@@ -691,7 +714,7 @@ std::string Program::listing(const Model& m, const Material* mat) const {
               << ((mat->renderFlags & (1u << 27)) ? "ALWAYS" : "LEQUAL") << (noz ? " no-update" : " update")
               << ", alpha test " << (!noz && xlu ? "GREATER 0" : "off") << "\n";
         } else {
-            o << "opaque, z LEQUAL update\n";
+            o << (mat->xlu ? "blend SRCALPHA/INVSRCALPHA, z LEQUAL no-update (material alpha < 1)\n" : "opaque, z LEQUAL update\n");
         }
     }
     for (auto& n : notes) o << "// note: " << n << "\n";

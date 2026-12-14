@@ -126,6 +126,10 @@ int main(int argc, char** argv) {
     if (op == "rename") { be.op = BoneEdit::Op::Rename; be.name = args.size() > 2 ? args[2] : "renamed_bone"; }
     else if (op == "add") { be.op = BoneEdit::Op::Add; be.name = args.size() > 2 ? args[2] : "added_bone"; be.trans = {1, 2, 3}; be.rot = {0.3f, -0.2f, 0.1f}; be.scale = {1, 1.5f, 1}; }
     else if (op == "dup" || op == "duptree") { be.op = BoneEdit::Op::Duplicate; be.withChildren = op == "duptree"; }
+    else if (op == "insert" || op == "insertat" || op == "insertx") {
+        be.op = BoneEdit::Op::InsertParent; be.name = "inserted_parent"; be.atBone = op == "insertat";
+        if (op == "insertx") { be.trans = {0.5f, -1, 2}; be.rot = {0.4f, 0.2f, -0.3f}; be.scale = {1.2f, 1.2f, 1.2f}; }
+    }
     else if (op == "remove" || op == "removedel") { be.op = BoneEdit::Op::Remove; be.mode = op == "remove" ? RemoveMode::MoveToParent : RemoveMode::DeleteParts; }
     else { std::fprintf(stderr, "unknown op\n"); return 1; }
 
@@ -146,7 +150,7 @@ int main(int argc, char** argv) {
     for (auto& b : ed.bones) en.insert(b.name);
     size_t expect = orig.bones.size();
     std::function<int(int)> subtree = [&](int b) { int n = 1; for (int c : orig.bones[size_t(b)].children) n += subtree(c); return n; };
-    if (op == "add" || op == "dup") expect += 1;
+    if (op == "add" || op == "dup" || op.rfind("insert", 0) == 0) expect += 1;
     if (op == "duptree") expect += size_t(subtree(bone));
     if (op == "remove" || op == "removedel") expect -= 1;
     check(ed.bones.size() == expect, "bone count " + std::to_string(orig.bones.size()) + " -> " + std::to_string(ed.bones.size()) + " (expected " + std::to_string(expect) + ")");
@@ -197,6 +201,12 @@ int main(int argc, char** argv) {
         int nb = findBone(ed, be.name), pb = findBone(ed, bname);
         Mat4 want = p.world[size_t(pb)] * Mat4::translate(be.trans) * Mat4::rotateXYZ(be.rot) * Mat4::scale(be.scale);
         check(nb >= 0 && ed.bones[size_t(nb)].parent == pb && matDiff(p.world[size_t(nb)], want) < 1e-4f, "new bone sits under " + bname + " with the given transform");
+    }
+    if (op.rfind("insert", 0) == 0) {
+        int nb = findBone(ed, be.name), cb = findBone(ed, bname);
+        int op0 = orig.bones[size_t(bone)].parent;
+        int want = op0 >= 0 ? findBone(ed, orig.bones[size_t(op0)].name) : -1;
+        check(nb >= 0 && cb >= 0 && ed.bones[size_t(cb)].parent == nb && ed.bones[size_t(nb)].parent == want, "new parent sits between " + bname + " and its old parent");
     }
     if (op == "dup" || op == "duptree") {
         int nb = findBone(ed, bname + "_copy");

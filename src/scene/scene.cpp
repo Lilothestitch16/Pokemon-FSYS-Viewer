@@ -1,6 +1,8 @@
 #include "scene.h"
 
 #include <cfloat>
+#include <map>
+#include <type_traits>
 #include <cmath>
 
 namespace fv {
@@ -346,6 +348,170 @@ void Model::computeBounds() {
         }
     }
     if (!any) { bboxMin = {-1, -1, -1}; bboxMax = {1, 1, 1}; }
+}
+
+// ------------------------------------------------------------ merging
+namespace {
+size_t fieldSize(FieldType t) {
+    switch (t) {
+        case FieldType::U8: case FieldType::S8: return 1;
+        case FieldType::U16: case FieldType::S16: case FieldType::Hex16: return 2;
+        case FieldType::RGB8: return 3;
+        default: return 4;
+    }
+}
+// editable field values (pointers and other read-only fields are left out)
+std::string fieldKey(const Fields& fs, const Bytes& b) {
+    std::string k;
+    for (const Field& f : fs) {
+        if (f.readOnly || f.noMerge) continue;
+        k += f.label;
+        k.push_back('=');
+        size_t n = fieldSize(f.type);
+        if (f.offset + n <= b.size()) k.append(reinterpret_cast<const char*>(&b[f.offset]), n);
+        k.push_back(';');
+    }
+    return k;
+}
+template <class T> void addRaw(std::string& k, const T& v) { k.append(reinterpret_cast<const char*>(&v), sizeof v); }
+void mirrorInto(Fields& keep, const Fields& gone) {
+    for (const Field& g : gone)
+        for (Field& f : keep)
+            if (f.label == g.label && f.type == g.type && f.offset != g.offset) {
+                f.mirrors.push_back(g.offset);
+                f.mirrors.insert(f.mirrors.end(), g.mirrors.begin(), g.mirrors.end());
+                break;
+            }
+}
+}  // namespace
+
+int Model::mergeDuplicates(const Bytes& b) {
+    int merged = 0;
+    // --- textures: same pixel data block, format, size, palette and settings
+    std::vector<int> imgMap(images.size());
+    std::map<std::string, int> imgSeen;
+    std::vector<Image> imgs;
+    for (size_t i = 0; i < images.size(); ++i) {
+        Image& im = images[i];
+        std::string k;
+        addRaw(k, im.dataOffset); addRaw(k, im.palOffset); addRaw(k, im.format); addRaw(k, im.palFormat);
+        addRaw(k, im.width); addRaw(k, im.height); addRaw(k, im.mipLevels);
+        k += fieldKey(im.fields, b);
+        if (!im.dataOffset) k += "#" + std::to_string(i);  // only data that lives in the file is shared
+        auto it = imgSeen.find(k);
+        if (it != imgSeen.end()) {
+            imgMap[i] = it->second;
+            mirrorInto(imgs[size_t(it->second)].fields, im.fields);
+            ++merged;
+            continue;
+        }
+        imgMap[i] = int(imgs.size());
+        imgSeen[k] = imgMap[i];
+        imgs.push_back(std::move(im));
+    }
+    images = std::move(imgs);
+    for (auto& mt : materials) for (auto& L : mt.layers) if (L.image >= 0 && size_t(L.image) < imgMap.size()) L.image = imgMap[size_t(L.image)];
+    for (auto& a : anims) for (auto& t : a.texs) for (int& i : t.images) if (i >= 0 && size_t(i) < imgMap.size()) i = imgMap[size_t(i)];
+
+    // --- materials. Their animation curves are part of the comparison.
+    auto curveKey = [](std::string& k, const Curve& c) {
+        addRaw(k, c.channel); addRaw(k, c.startFrame);
+        for (auto& key : c.keys) { addRaw(k, key.frame); addRaw(k, key.value); addRaw(k, key.op); addRaw(k, key.tanIn); addRaw(k, key.tanOut); }
+    };
+    std::vector<std::string> animKey(materials.size());
+    for (size_t ai = 0; ai < anims.size(); ++ai) {
+        for (auto& t : anims[ai].mats)
+            if (t.material >= 0 && size_t(t.material) < animKey.size()) {
+                std::string& k = animKey[size_t(t.material)];
+                k += "|m" + std::to_string(ai);
+                for (auto& [ch, c] : t.curves) { addRaw(k, ch); curveKey(k, c); }
+            }
+        for (auto& t : anims[ai].texs)
+            if (t.material >= 0 && size_t(t.material) < animKey.size()) {
+                std::string& k = animKey[size_t(t.material)];
+                k += "|t" + std::to_string(ai) + "." + std::to_string(t.layer);
+                for (int i : t.images) addRaw(k, i);
+                for (auto& [ch, c] : t.curves) { addRaw(k, ch); curveKey(k, c); }
+            }
+    }
+    std::vector<int> matMap(materials.size());
+    std::map<std::string, int> matSeen;
+    std::vector<Material> mats;
+    std::vector<int> newIndexOfKept;
+    int mergedMats = 0;
+    for (size_t i = 0; i < materials.size(); ++i) {
+        Material& mt = materials[i];
+        std::string k = mt.name + "|" + fieldKey(mt.fields, b);
+        addRaw(k, mt.ambient); addRaw(k, mt.diffuse); addRaw(k, mt.specular); addRaw(k, mt.alpha); addRaw(k, mt.shininess);
+        addRaw(k, mt.renderFlags); addRaw(k, mt.hasPE); addRaw(k, mt.blendMode); addRaw(k, mt.srcFactor); addRaw(k, mt.dstFactor);
+        addRaw(k, mt.depthFunc); addRaw(k, mt.peFlags); addRaw(k, mt.xlu); addRaw(k, mt.lighting);
+        addRaw(k, mt.sdr.valid); addRaw(k, mt.sdr.flags); addRaw(k, mt.sdr.emisMask); addRaw(k, mt.sdr.emisMap);
+        addRaw(k, mt.sdr.specMask); addRaw(k, mt.sdr.specMap); addRaw(k, mt.sdr.emisColor); addRaw(k, mt.sdr.unk68);
+        for (auto& L : mt.layers) {
+            addRaw(k, L.image); addRaw(k, L.colorOp); addRaw(k, L.alphaOp); addRaw(k, L.coordType); addRaw(k, L.flags);
+            addRaw(k, L.blend); addRaw(k, L.wrapS); addRaw(k, L.wrapT); addRaw(k, L.sdrScale); addRaw(k, L.texGenSrc);
+            k += fieldKey(L.fields, b);
+        }
+        k += animKey[i];
+        auto it = matSeen.find(k);
+        if (it != matSeen.end()) {
+            Material& keep = mats[size_t(it->second)];
+            matMap[i] = it->second;
+            mirrorInto(keep.fields, mt.fields);
+            for (size_t l = 0; l < keep.layers.size() && l < mt.layers.size(); ++l) mirrorInto(keep.layers[l].fields, mt.layers[l].fields);
+            ++mergedMats;
+            continue;
+        }
+        matMap[i] = int(mats.size());
+        matSeen[k] = matMap[i];
+        mats.push_back(std::move(mt));
+    }
+    materials = std::move(mats);
+    for (auto& me : meshes) if (me.material >= 0 && size_t(me.material) < matMap.size()) me.material = matMap[size_t(me.material)];
+    // tracks of merged materials: identical to the kept ones, become key mirrors
+    std::vector<char> keptIdx(matMap.size(), 0);
+    {
+        std::vector<char> seen(materials.size(), 0);
+        for (size_t i = 0; i < matMap.size(); ++i) if (!seen[size_t(matMap[i])]) { seen[size_t(matMap[i])] = 1; keptIdx[i] = 1; }
+    }
+    auto mirrorTracks = [&](auto& tracks, auto matching) {
+        using T = typename std::decay_t<decltype(tracks)>::value_type;
+        std::vector<T> out;
+        for (auto& t : tracks) {
+            if (t.material < 0 || size_t(t.material) >= matMap.size() || keptIdx[size_t(t.material)]) {
+                if (t.material >= 0 && size_t(t.material) < matMap.size()) t.material = matMap[size_t(t.material)];
+                out.push_back(t);
+                continue;
+            }
+            int to = matMap[size_t(t.material)];
+            for (auto& o : out)
+                if (o.material == to && matching(o, t))
+                    for (size_t c = 0; c < o.curves.size() && c < t.curves.size(); ++c) {
+                        Curve m2 = t.curves[c].second;
+                        m2.mirrors.clear();
+                        o.curves[c].second.mirrors.push_back(m2);
+                    }
+        }
+        tracks = std::move(out);
+    };
+    for (auto& a : anims) {
+        mirrorTracks(a.mats, [](const MatTrack&, const MatTrack&) { return true; });
+        mirrorTracks(a.texs, [](const TexTrack& x, const TexTrack& y) { return x.layer == y.layer; });
+    }
+    // --- names stay unique (materials that differ but share a name)
+    std::map<std::string, int> used;
+    for (auto& mt : materials) {
+        int n = used[mt.name]++;
+        if (n) {
+            std::string nn;
+            do nn = mt.name + "_" + std::to_string(++n); while (used.count(nn));
+            used[nn] = 1;
+            notes.push_back("material '" + mt.name + "' appears with different settings; the copy is listed as '" + nn + "'");
+            mt.name = nn;
+        }
+    }
+    if (mergedMats) notes.push_back(std::to_string(mergedMats) + " duplicate material(s) merged; edits apply to every copy in the file");
+    return merged + mergedMats;
 }
 
 }  // namespace fv

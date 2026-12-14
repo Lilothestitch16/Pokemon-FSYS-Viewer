@@ -161,7 +161,7 @@ struct App {
     std::vector<Snap> undo, redo;
     std::string status;
     // skeleton editing
-    struct BoneDialog { bool open = false; BoneEdit::Op op = BoneEdit::Op::Rename; int bone = -1; char name[64] = ""; float t[3] = {0, 0, 0}, r[3] = {0, 0, 0}, s[3] = {1, 1, 1}; } boneDlg;
+    struct BoneDialog { bool open = false; bool atBone = false; BoneEdit::Op op = BoneEdit::Op::Rename; int bone = -1; char name[64] = ""; float t[3] = {0, 0, 0}, r[3] = {0, 0, 0}, s[3] = {1, 1, 1}; } boneDlg;
     std::vector<std::string> lastBoneNotes;
     bool boneEditAllMatching = true;  // also edit models with the same skeleton (normal + shiny)
     std::string lastBoneEdit;
@@ -294,7 +294,11 @@ struct App {
         boneDlg.open = true;
         boneDlg.op = op;
         boneDlg.bone = bone;
-        std::string n = op == BoneEdit::Op::Rename ? m->bones[size_t(bone)].name : op == BoneEdit::Op::Add ? "new_bone" : m->bones[size_t(bone)].name + "_copy";
+        std::string n = op == BoneEdit::Op::Rename ? m->bones[size_t(bone)].name
+                        : op == BoneEdit::Op::Add ? "new_bone"
+                        : op == BoneEdit::Op::InsertParent ? m->bones[size_t(bone)].name + "_parent"
+                                                           : m->bones[size_t(bone)].name + "_copy";
+        boneDlg.atBone = op == BoneEdit::Op::InsertParent;
         std::snprintf(boneDlg.name, sizeof boneDlg.name, "%s", n.c_str());
     }
     void removeBone(int bone, RemoveMode mode) {
@@ -316,6 +320,7 @@ struct App {
         }
         if (ImGui::MenuItem("Rename...")) openBoneDialog(BoneEdit::Op::Rename, b);
         if (ImGui::MenuItem("Add child bone...")) openBoneDialog(BoneEdit::Op::Add, b);
+        if (ImGui::MenuItem("Insert parent bone...")) openBoneDialog(BoneEdit::Op::InsertParent, b);
         if (ImGui::MenuItem("Duplicate...", nullptr, false, !root)) openBoneDialog(BoneEdit::Op::Duplicate, b);
         if (ImGui::MenuItem("Duplicate with children", nullptr, false, !root)) {
             BoneEdit e; e.op = BoneEdit::Op::Duplicate; e.bone = b; e.withChildren = true; boneEdit(e);
@@ -330,10 +335,21 @@ struct App {
         const Model* m = model();
         if (!m || boneDlg.bone < 0 || boneDlg.bone >= int(m->bones.size())) { boneDlg.open = false; ImGui::CloseCurrentPopup(); ImGui::EndPopup(); return; }
         const std::string& target = m->bones[size_t(boneDlg.bone)].name;
-        bool add = boneDlg.op == BoneEdit::Op::Add;
-        ImGui::Text("%s %s", add ? "New child of" : boneDlg.op == BoneEdit::Op::Rename ? "Rename" : "Duplicate", target.c_str());
+        bool add = boneDlg.op == BoneEdit::Op::Add, ins = boneDlg.op == BoneEdit::Op::InsertParent;
+        ImGui::Text("%s %s", add ? "New child of" : ins ? "New parent for" : boneDlg.op == BoneEdit::Op::Rename ? "Rename" : "Duplicate", target.c_str());
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
         bool enter = ImGui::InputText("Name", boneDlg.name, sizeof boneDlg.name, ImGuiInputTextFlags_EnterReturnsTrue);
+        if (ins) {
+            int par = m->bones[size_t(boneDlg.bone)].parent;
+            ImGui::Checkbox("Place at the bone's position", &boneDlg.atBone);
+            if (!boneDlg.atBone) {
+                ImGui::TextDisabled("Rest pose relative to %s", par >= 0 ? m->bones[size_t(par)].name.c_str() : "the model origin");
+                ImGui::DragFloat3("Position", boneDlg.t, 0.05f);
+                ImGui::DragFloat3("Rotation (deg)", boneDlg.r, 0.5f);
+                ImGui::DragFloat3("Scale", boneDlg.s, 0.01f);
+            }
+            ImGui::TextDisabled("%s keeps its world transform and its animation.", target.c_str());
+        }
         if (add) {
             ImGui::TextDisabled("Rest pose relative to %s", target.c_str());
             ImGui::DragFloat3("Position", boneDlg.t, 0.05f);
@@ -352,6 +368,7 @@ struct App {
             e.trans = {boneDlg.t[0], boneDlg.t[1], boneDlg.t[2]};
             e.rot = Vec3(boneDlg.r[0], boneDlg.r[1], boneDlg.r[2]) * (kPi / 180.f);
             e.scale = {boneDlg.s[0], boneDlg.s[1], boneDlg.s[2]};
+            e.atBone = ins && boneDlg.atBone;
             boneEdit(e);
             boneDlg.open = false;
             ImGui::CloseCurrentPopup();
@@ -680,6 +697,8 @@ struct App {
         if (ImGui::Button("Rename...")) openBoneDialog(BoneEdit::Op::Rename, bi);
         ImGui::SameLine();
         if (ImGui::Button("Add child...")) openBoneDialog(BoneEdit::Op::Add, bi);
+        ImGui::SameLine();
+        if (ImGui::Button("Insert parent...")) openBoneDialog(BoneEdit::Op::InsertParent, bi);
         ImGui::BeginDisabled(root);
         if (ImGui::Button("Duplicate...")) openBoneDialog(BoneEdit::Op::Duplicate, bi);
         ImGui::SameLine();

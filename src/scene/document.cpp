@@ -73,6 +73,7 @@ void Document::reparse(int e) {
             return;
         }
         model->computeBounds();
+        model->mergeDuplicates(d);
         em.model = std::move(model);
     } catch (const std::exception& ex) {
         em.error = ex.what();
@@ -108,13 +109,15 @@ static void markDirty(Document& doc, int e) {
 
 void Document::writeField(int e, const Field& f, double v) {
     Bytes& d = fsys.entries[e].data;
-    switch (f.type) {
-        case FieldType::U8: wr8(d, f.offset, uint8_t(std::clamp(v, 0.0, 255.0))); break;
-        case FieldType::S8: wr8(d, f.offset, uint8_t(int8_t(std::clamp(v, -128.0, 127.0)))); break;
-        case FieldType::U16: case FieldType::Hex16: wr16(d, f.offset, uint16_t(std::clamp(v, 0.0, 65535.0))); break;
-        case FieldType::S16: wr16(d, f.offset, uint16_t(int16_t(std::clamp(v, -32768.0, 32767.0)))); break;
-        case FieldType::U32: case FieldType::Hex32: wr32(d, f.offset, uint32_t(std::clamp(v, 0.0, 4294967295.0))); break;
-        case FieldType::F32: case FieldType::Angle: wrf(d, f.offset, float(v)); break;
+    std::vector<size_t> at{f.offset};
+    at.insert(at.end(), f.mirrors.begin(), f.mirrors.end());
+    for (size_t o : at) switch (f.type) {
+        case FieldType::U8: wr8(d, o, uint8_t(std::clamp(v, 0.0, 255.0))); break;
+        case FieldType::S8: wr8(d, o, uint8_t(int8_t(std::clamp(v, -128.0, 127.0)))); break;
+        case FieldType::U16: case FieldType::Hex16: wr16(d, o, uint16_t(std::clamp(v, 0.0, 65535.0))); break;
+        case FieldType::S16: wr16(d, o, uint16_t(int16_t(std::clamp(v, -32768.0, 32767.0)))); break;
+        case FieldType::U32: case FieldType::Hex32: wr32(d, o, uint32_t(std::clamp(v, 0.0, 4294967295.0))); break;
+        case FieldType::F32: case FieldType::Angle: wrf(d, o, float(v)); break;
         default: return;
     }
     markDirty(*this, e);
@@ -129,7 +132,10 @@ void Document::readColor(int e, const Field& f, float c[4]) const {
 void Document::writeColor(int e, const Field& f, const float c[4]) {
     Bytes& d = fsys.entries[e].data;
     int n = f.type == FieldType::RGB8 ? 3 : 4;
-    for (int i = 0; i < n; ++i) wr8(d, f.offset + i, uint8_t(std::lround(std::clamp(c[i], 0.f, 1.f) * 255.f)));
+    std::vector<size_t> at{f.offset};
+    at.insert(at.end(), f.mirrors.begin(), f.mirrors.end());
+    for (size_t o : at)
+        for (int i = 0; i < n; ++i) wr8(d, o + size_t(i), uint8_t(std::lround(std::clamp(c[i], 0.f, 1.f) * 255.f)));
     markDirty(*this, e);
 }
 
@@ -176,6 +182,8 @@ void Document::replaceImage(int e, int image, const std::vector<uint8_t>& rgba, 
 bool Document::setKeyValue(int e, const Curve& c, size_t key, float value) {
     Bytes& d = fsys.entries[e].data;
     bool ok = c.kind == CurveKind::HsdFobj ? hsdWriteKeyValue(d, c, key, value) : sdrWriteKeyValue(d, c, key, value);
+    for (const Curve& mc : c.mirrors)
+        if (key < mc.keys.size()) mc.kind == CurveKind::HsdFobj ? hsdWriteKeyValue(d, mc, key, value) : sdrWriteKeyValue(d, mc, key, value);
     if (ok) markDirty(*this, e);
     return ok;
 }

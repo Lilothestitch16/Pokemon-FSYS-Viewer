@@ -39,6 +39,7 @@ public:
             case BoneEdit::Op::Add: add(e); break;
             case BoneEdit::Op::Duplicate: duplicate(e); break;
             case BoneEdit::Op::Remove: remove(e.bone, e.mode); break;
+            case BoneEdit::Op::InsertParent: insertParent(e); break;
         }
         return res;
     }
@@ -120,6 +121,57 @@ private:
     }
 
     // --------------------------------------------------------------- add
+    // new joint node (type 2) with the layout of the model's first joint
+    uint32_t makeJoint(const std::string& name, const Vec3& t, const Vec3& r, const Vec3& s, const Mat4& parentWorld) {
+        int tmpl = -1;
+        for (size_t i = 0; i < m.bones.size() && tmpl < 0; ++i) if (m.bones[i].kind == BoneKind::SdrJoint) tmpl = int(i);
+        if (tmpl < 0) throw FormatError("the model has no joint to copy the layout from");
+        uint32_t n = allocCopy(node(tmpl), 0x74);
+        wr32(b, n, 2);
+        wr32(b, n + 4, allocString(name));
+        wr16(b, n + 8, uint16_t(newId()));
+        wr32(b, n + 0x0C, allocVec(t));
+        wr32(b, n + 0x10, allocVec(r));
+        wr32(b, n + 0x14, allocVec(s));
+        for (uint32_t f : {0x18u, 0x1Cu, 0x20u, 0x24u, 0x28u, 0x2Cu}) wr32(b, n + f, 0);
+        for (int i = 0; i < 3; ++i) wrf(b, n + 0x34 + uint32_t(i) * 4, 0);
+        Mat4 inv = (parentWorld * Mat4::translate(t) * Mat4::rotateXYZ(r) * Mat4::scale(s)).inverse();
+        for (int rr = 0; rr < 3; ++rr)
+            for (int cc = 0; cc < 4; ++cc) wrf(b, n + 0x44 + uint32_t(rr * 4 + cc) * 4, inv.at(rr, cc));
+        return n;
+    }
+
+    void insertParent(const BoneEdit& e) {
+        int c = e.bone, parent = m.bones[size_t(c)].parent;
+        {
+            Mat4 N0 = Mat4::translate(e.trans) * Mat4::rotateXYZ(e.rot) * Mat4::scale(e.scale);
+            bool id0 = true;
+            for (int k = 0; k < 16; ++k) if (std::fabs(N0.m[k] - Mat4().m[k]) > 1e-6f) id0 = false;
+            if (!id0 && !nodeSize.count(type(c)))
+                throw FormatError("a mesh node keeps no transform of its own, so its new parent must sit at the old parent's origin (no position, rotation or scale)");
+        }
+        Pose rest;
+        restPose(m, rest);
+        uint32_t n = makeJoint(e.name, e.trans, e.rot, e.scale, parent >= 0 ? rest.world[size_t(parent)] : Mat4());
+        auto kids = childNodes(parent);
+        *std::find(kids.begin(), kids.end(), node(c)) = n;
+        wr32(b, node(c) + 0x28, 0);
+        wr32(b, n + 0x24, node(c));
+        linkChildren(parent, kids);
+        Mat4 N = Mat4::translate(e.trans) * Mat4::rotateXYZ(e.rot) * Mat4::scale(e.scale);
+        bool ident = true;
+        for (int k = 0; k < 16; ++k) if (std::fabs(N.m[k] - Mat4().m[k]) > 1e-6f) ident = false;
+        if (!ident && !nodeSize.count(type(c)))
+            throw FormatError("a mesh node keeps no transform of its own, so its new parent must sit at the old parent's origin (no position, rotation or scale)");
+        if (!ident) {
+            fixedLeft = N.inverse();
+            reparentChild(-1, c, rest);
+        }
+        res.message = "inserted " + e.name + " as the parent of " + m.bones[size_t(c)].name +
+                      (parent >= 0 ? " (under " + m.bones[size_t(parent)].name + ")" : " (new root)");
+        res.newBoneName = e.name;
+    }
+
     void add(const BoneEdit& e) {
         int tmpl = -1;
         for (size_t i = 0; i < m.bones.size() && tmpl < 0; ++i) if (m.bones[i].kind == BoneKind::SdrJoint) tmpl = int(i);
@@ -208,11 +260,14 @@ private:
         return kf;
     }
 
+    Mat4 fixedLeft;  // bone < 0: insert parent (new local = fixedLeft * local)
+    Mat4 leftOf(const Pose& p, int bone) const { return bone >= 0 ? p.local[size_t(bone)] : fixedLeft; }
+
     void reparentChild(int bone, int c, const Pose& rest) {
         Vec3 s0, r0, t0;
-        solveLocal(c, rest.local[size_t(bone)] * rest.local[size_t(c)], s0, r0, t0);
+        solveLocal(c, leftOf(rest, bone) * rest.local[size_t(c)], s0, r0, t0);
         {
-            Mat4 M = rest.local[size_t(bone)] * rest.local[size_t(c)], back = boneLocalNoPivot(c, s0, r0, t0);
+            Mat4 M = leftOf(rest, bone) * rest.local[size_t(c)], back = boneLocalNoPivot(c, s0, r0, t0);
             float err = 0;
             for (int k = 0; k < 12; ++k) err = std::max(err, std::fabs(back.m[k] - M.m[k]));
             if (err > 1e-4f * (1.f + length(t0)))
@@ -224,7 +279,7 @@ private:
         writeVec(cn, 0x10, r0);
         writeVec(cn, 0x14, s0);
 
-        auto eb = entries(node(bone)), ec = entries(cn);
+        auto eb = bone >= 0 ? entries(node(bone)) : std::vector<Entry>(), ec = entries(cn);
         std::map<int, uint32_t> byB, byC;
         for (auto& e : eb) byB[e.action] = e.at;
         for (auto& e : ec) byC[e.action] = e.at;
@@ -243,7 +298,7 @@ private:
             for (int f = 0; f <= frames; ++f) {
                 evaluatePose(m, &A, float(f), p);
                 Vec3 s, r, t;
-                Mat4 Mf = p.local[size_t(bone)] * p.local[size_t(c)];
+                Mat4 Mf = leftOf(p, bone) * p.local[size_t(c)];
                 solveLocal(c, Mf, s, r, t);
                 Mat4 back = boneLocalNoPivot(c, s, r, t);
                 for (int k = 0; k < 12; ++k) shear = std::max(shear, std::fabs(back.m[k] - Mf.m[k]) / (1.f + length(t)));

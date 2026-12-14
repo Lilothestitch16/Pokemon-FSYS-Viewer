@@ -78,6 +78,7 @@ public:
             case BoneEdit::Op::Add: add(e); break;
             case BoneEdit::Op::Duplicate: duplicate(e); break;
             case BoneEdit::Op::Remove: remove(e.bone, e.mode); break;
+            case BoneEdit::Op::InsertParent: insertParent(e); break;
         }
         file_ = D.serialize();
         return res;
@@ -268,6 +269,33 @@ private:
         freezeNames();
         relink();
         res.message = "added " + e.name + " under " + m.bones[parent].name;
+        res.newBoneName = e.name;
+    }
+
+    // ----------------------------------------------------- insert parent
+    void insertParent(const BoneEdit& e) {
+        int c = e.bone;
+        int parent = nodes[c].parent, group = nodes[c].group;
+        uint32_t j = D.alloc(0x40);
+        writeSRT(j, e.scale, e.rot, e.trans);
+        D.setPtr(j, D.allocString(e.name));
+        int n = newNode(j, parent, group, e.name);
+        auto& sib = siblings(c);
+        *std::find(sib.begin(), sib.end(), c) = n;
+        nodes[n].kids = {c};
+        nodes[c].parent = n;
+        Mat4 N = Mat4::translate(e.trans) * Mat4::rotateXYZ(e.rot) * Mat4::scale(e.scale);
+        if (!isIdentity(N)) {  // the bone keeps its world transform: new local = N^-1 * local, animation baked
+            fixedLeft = N.inverse();
+            Pose rest;
+            restPose(m, rest);
+            reparentChild(-1, c, rest);
+            for (auto& [child, list] : shearAnims) res.warnings.push_back(child + ": the new parent's non-uniform scale cannot be compensated exactly");
+        }
+        freezeNames();
+        relink();
+        res.message = "inserted " + e.name + " as the parent of " + m.bones[size_t(c)].name +
+                      (parent >= 0 ? " (under " + m.bones[size_t(parent)].name + ")" : " (new root)");
         res.newBoneName = e.name;
     }
 
@@ -731,8 +759,13 @@ private:
 
     // New rest pose and baked animation of `c` once its parent `b` is gone:
     // local(c) = local(b) * local(c), sampled on every frame.
+    // b < 0: the child is moved under a new joint whose local matrix is the
+    // inverse of `fixedLeft` (insert parent), i.e. new local = fixedLeft * local
+    Mat4 fixedLeft;
+    Mat4 leftOf(const Pose& p, int b) const { return b >= 0 ? p.local[size_t(b)] : fixedLeft; }
+
     void reparentChild(int b, int c, const Pose& rest) {
-        Mat4 M = rest.local[b] * rest.local[c];
+        Mat4 M = leftOf(rest, b) * rest.local[c];
         Vec3 s0, r0, t0;
         decomposeEuler(M, s0, r0, t0);
         uint32_t cj = nodes[c].off;
@@ -747,7 +780,7 @@ private:
         }
         for (auto& t : trees) {
             if (t.kind != 0) continue;
-            uint32_t nb = t.nodeOf[b], nc = t.nodeOf[c];
+            uint32_t nb = b >= 0 ? t.nodeOf[b] : NIL, nc = t.nodeOf[c];
             uint32_t aB = nb != NIL ? P(nb + 8) : NIL, aC = nc != NIL ? P(nc + 8) : NIL;
             if (aB == NIL && aC == NIL) continue;
             if (size_t(t.index) >= m.anims.size()) continue;
@@ -760,7 +793,7 @@ private:
             for (int f = 0; f <= frames; ++f) {
                 evaluatePose(m, &A, float(f), p);
                 Vec3 s, r, tr;
-                Mat4 Mf = p.local[b] * p.local[c];
+                Mat4 Mf = leftOf(p, b) * p.local[c];
                 decomposeEuler(Mf, s, r, tr);
                 Mat4 back = Mat4::translate(tr) * Mat4::rotateXYZ(r) * Mat4::scale(s);
                 for (int k = 0; k < 12; ++k) shear = std::max(shear, std::fabs(back.m[k] - Mf.m[k]) / (1.f + length(tr)));

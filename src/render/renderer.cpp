@@ -86,7 +86,12 @@ struct PEState {
 };
 PEState peState(const Material* mt) {
     PEState s;
-    if (!mt || mt->sdr.valid) return s;
+    if (!mt) return s;
+    if (mt->sdr.valid) {  // PBR: translucent when the material alpha is below 1
+        s.blend = mt->xlu;
+        s.depthWrite = !mt->xlu;
+        return s;
+    }
     if (mt->hasPE) {
         s.colorWrite = mt->peFlags & 1;
         s.blend = mt->blendMode == 1 || mt->blendMode == 3;

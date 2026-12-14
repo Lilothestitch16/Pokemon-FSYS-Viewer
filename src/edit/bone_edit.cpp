@@ -32,7 +32,7 @@ BoneEditResult applyBoneEdit(Bytes& bytes, ModelFormat fmt, Game game, const Mod
     if (edit.op != BoneEdit::Op::Add || edit.bone >= 0) {
         if (edit.bone < 0 || size_t(edit.bone) >= model.bones.size()) throw FormatError("no such bone");
     }
-    if ((edit.op == BoneEdit::Op::Rename || edit.op == BoneEdit::Op::Add) && edit.name.empty())
+    if ((edit.op == BoneEdit::Op::Rename || edit.op == BoneEdit::Op::Add || edit.op == BoneEdit::Op::InsertParent) && edit.name.empty())
         throw FormatError("a bone name is required");
     for (char c : edit.name)
         if (uint8_t(c) < 0x20) throw FormatError("bone names cannot contain control characters");
@@ -40,17 +40,28 @@ BoneEditResult applyBoneEdit(Bytes& bytes, ModelFormat fmt, Game game, const Mod
     if (edit.op == BoneEdit::Op::Duplicate && model.bones[size_t(edit.bone)].parent < 0)
         throw FormatError("the root bone cannot be duplicated (a model has a single root); duplicate a bone below it");
 
+    BoneEdit ed = edit;
+    if (ed.op == BoneEdit::Op::InsertParent && ed.atBone) {
+        Pose rest;
+        restPose(model, rest);
+        ed.trans = rest.local[size_t(ed.bone)].translation();
+        ed.rot = {0, 0, 0};
+        ed.scale = {1, 1, 1};
+    }
+    for (auto& b : model.bones)
+        if (b.name == ed.name && ed.op != BoneEdit::Op::Remove && ed.op != BoneEdit::Op::Duplicate)
+            throw FormatError("a bone named '" + ed.name + "' already exists");
     BoneEditResult r;
     switch (fmt) {
         case ModelFormat::Sdr: {
             Bytes work = bytes;
-            r = sdrBoneEdit(work, model, edit);
+            r = sdrBoneEdit(work, model, ed);
             bytes.swap(work);
             break;
         }
         case ModelFormat::Dat: {
             Bytes dat(bytes.begin(), bytes.begin() + long(std::min<size_t>(bytes.size(), rd32(bytes, 0))));
-            r = hsdBoneEdit(dat, 0x20, model, edit);
+            r = hsdBoneEdit(dat, 0x20, model, ed);
             bytes.swap(dat);
             break;
         }
@@ -58,7 +69,7 @@ BoneEditResult applyBoneEdit(Bytes& bytes, ModelFormat fmt, Game game, const Mod
             PkxInfo p = probePkx(bytes, game);
             if (!p.valid) throw FormatError("not a PKX container");
             Bytes dat(bytes.begin() + long(p.datOffset), bytes.begin() + long(p.datOffset + p.datSize));
-            r = hsdBoneEdit(dat, p.datOffset + 0x20, model, edit);
+            r = hsdBoneEdit(dat, p.datOffset + 0x20, model, ed);
             Bytes out = pkxWithDat(bytes, p, dat);
             bytes.swap(out);
             break;

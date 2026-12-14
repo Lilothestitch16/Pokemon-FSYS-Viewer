@@ -23,6 +23,8 @@ struct Field {
     size_t offset = 0;  // absolute offset in entry data
     std::string tip;
     bool readOnly = false;
+    bool noMerge = false;         // unknown meaning, differs between otherwise identical copies
+    std::vector<size_t> mirrors;  // merged duplicates: the same value at these offsets too
 };
 using Fields = std::vector<Field>;
 
@@ -191,6 +193,7 @@ struct Curve {
     float valueScale = 1.f;
     bool littleEndian = false;
     std::string desc;
+    std::vector<Curve> mirrors;        // merged duplicates: key edits are written to these too
     float evaluate(float frame) const;
     float endFrame() const { return keys.empty() ? 0 : keys.back().frame; }
 };
@@ -243,6 +246,9 @@ struct Model {
 
     Vec3 bboxMin, bboxMax;
     void computeBounds();
+    // Merges materials (and textures) that are identical in every respect;
+    // their fields then write to every copy. Returns the number merged.
+    int mergeDuplicates(const Bytes& entry);
 };
 
 // ------------------------------------------------------------- pose / skinning

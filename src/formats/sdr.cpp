@@ -142,7 +142,8 @@ struct SdrLoader {
                 addF(L.fields, "Slot enable", FieldType::U8, desc, "1 on UV-mapped slots, 0 on normal-mapped (env) slots");
                 addF(L.fields, "Tex gen source", FieldType::U8, desc + 1, "GXTexGenSrc: 4 = TEX0 (UV), 1 = NRM (sphere / env map)");
                 addF(L.fields, "Tex gen byte 2", FieldType::U8, desc + 2);
-                addF(L.fields, "Tex gen byte 3", FieldType::U8, desc + 3);
+                addF(L.fields, "Tex gen byte 3", FieldType::U8, desc + 3, "0, 5 or 7; differs between copies of the same material in different mesh nodes (meaning unknown)");
+                L.fields.back().noMerge = true;
                 addF(L.fields, "UV scale S", FieldType::F32, desc + 0x10);
                 addF(L.fields, "UV scale T", FieldType::F32, desc + 0x14);
             }
@@ -165,7 +166,13 @@ struct SdrLoader {
             S.emisColor = col(mt + 0x70);
             S.specColor = M.specular;
             S.unk68 = rdf(b, mt + 0x68);
-            addF(M.fields, "Shading flags", FieldType::Hex16, mt + 0x5C, "bit1 emission layer, bit2 specular env map (others unknown)");
+            // bit 0: lit. Only Cresselia's wings (0x1EA) clear it: they are drawn with the
+            // material ambient colour alone (white, alpha 0xE5) and their diffuse is black.
+            M.lighting = (S.flags & 1) != 0;
+            M.alpha = M.lighting ? M.diffuse.w : M.ambient.w;
+            M.xlu = M.alpha < 0.999f;
+            addF(M.fields, "Shading flags", FieldType::Hex16, mt + 0x5C,
+                 "bit0 lit (off: unlit, ambient colour only), bit1 emission layer, bit2 specular env map (others unknown)");
             addF(M.fields, "Texture count", FieldType::U8, mt + 0x5A, "", true);
             addF(M.fields, "Emission slots", FieldType::Hex32, mt + 0x6C, "bytes: mask slot, mask slot, map slot, map slot (FF = none)");
             addF(M.fields, "Emission colour", FieldType::RGBA8, mt + 0x70);

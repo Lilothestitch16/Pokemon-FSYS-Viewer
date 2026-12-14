@@ -841,12 +841,17 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
         }
     }
     int numNodes = int(nb + influences.size());
+    {  // the fallback material is only written when a mesh has no material
+        bool used = false;
+        for (auto& o : objs) used |= o.material == defaultMat;
+        if (!used) mats.pop_back();
+    }
 
     // XLU classification (same rules as the renderer's pixel engine)
     for (OutMaterial& om : mats) {
         if (om.src < 0) continue;
         const Material& mt = m.materials[om.src];
-        if (mt.sdr.valid) continue;
+        if (mt.sdr.valid) { om.xlu = mt.xlu; continue; }
         om.xlu = mt.hasPE ? (mt.blendMode == 1 || mt.blendMode == 3) : (mt.renderFlags & (1u << 30)) != 0;
     }
     for (auto& o : objs) o.xlu = mats[o.material].xlu;
@@ -1482,7 +1487,10 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
         int comp0 = 7, comp1 = 7, aop = 0, ref0 = 0, ref1 = 0;
         int zEnable = 1, zFunc = 3, zUpdate = 1;
         int blendOn = 0, src = 4, dst = 5, subtract = 0;
-        if (sm && !sm->sdr.valid) {
+        if (sm && sm->sdr.valid && sm->xlu) {
+            blendOn = 1;
+            zUpdate = 0;
+        } else if (sm && !sm->sdr.valid) {
             if (sm->hasPE) {
                 comp0 = sm->alphaComp0; comp1 = sm->alphaComp1; aop = sm->alphaOp; ref0 = sm->alphaRef0; ref1 = sm->alphaRef1;
                 zEnable = (sm->peFlags & 0x10) ? 1 : 0; zFunc = gxDepth(sm->depthFunc); zUpdate = (sm->peFlags & 0x20) ? 1 : 0;

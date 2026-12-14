@@ -45,9 +45,19 @@ GameCube/Wii GPUs have no programmable pixel shaders. A material's "shader" is a
   - specular layer: colour × mask × sphere env map (slots with texgen source NRM), or a Phong highlight
   - emission layer: colour × mask × map (Dialga's glowing lines, Giratina's red spots)
   - flag bits 1/2 mark the emission and env layers; this held for every material checked.
+  - **Unlit materials** (shading-flags bit 0 clear) are drawn as texture × material ambient colour, with no lighting. Their alpha is the material alpha, and the material is blended when that alpha is below 1.
+    - Only Cresselia's `wingMat` uses this: flags `0x1EA`, ambient white with alpha `0xE5`, and a black diffuse.
+    - Earlier versions treated it as lit (texture × black diffuse), which is why the wings were pure black.
+    - The wings now render pink and slightly translucent. The renderer, the decompiled listing and the Brawl export (blended material, no depth write) all follow this.
 - **In the editor:** Inspector → material → *Shader (decompiled)* shows the TEV stage listing and the generated GLSL. Both update live as you edit material values.
 - **From the command line:** `fsysview shaders <file> <dir>` writes `.tev.txt` and `.frag.glsl` for every material.
 - **Debug views:** normals, UV0, vertex colour, per-bone weight heat-map, first TEV stage only. You can also toggle textures, lighting, wireframe, skeleton, grid, bounding box and culling.
+
+**Duplicate materials and textures are merged**
+- Two materials that are identical in every respect are listed once. This covers values, shading flags, texture slots and their animation curves, and is common in PBR files, where each mesh node carries its own copy (Cresselia's two `wingMat`s, Dialga's `dialga_body_hard`). Textures that point at the same pixel data are merged the same way.
+- The file keeps every copy. Editing the merged entry writes the same value to all of them, for material colours, flags, slot settings and animation keys. The normal and shiny models therefore stay consistent with themselves.
+- Materials that share a name but really differ (Dialga's third `dialga_body_hard` has different shading flags) are kept and listed with a suffix (`dialga_body_hard_2`). Names therefore stay unique in the editor and in the Brawl export.
+- One byte of the PBR texture-slot block ("Tex gen byte 3": 0, 5 or 7) differs between otherwise identical copies in different mesh nodes, and nothing reads it. It is ignored when comparing.
 
 **Textures**
 - Decodes every GX format: I4, I8, IA4, IA8, RGB565, RGB5A3, RGBA8, C4, C8, C14X2 (with IA8 / RGB565 / RGB5A3 palettes) and CMPR.
@@ -149,6 +159,7 @@ Right-click a bone in the scene tree, or use the buttons in the bone inspector (
 |---|---|
 | **Rename...** | Stores the new name in the file (HSD: the joint's name field; SDR: the node's name string). |
 | **Add child bone...** | A new joint under the clicked bone, with a rest position / rotation / scale relative to it. |
+| **Insert parent bone...** | A new joint between the clicked bone and its parent (or above the root). You can place it at the bone's position (the default) or give a transform relative to the old parent. The bone keeps its world transform; when the new parent isn't at the identity, the bone's rest pose and animation are rebased onto it. On PBR mesh nodes the new parent must sit at the identity, since mesh nodes keep no transform. |
 | **Duplicate...** | A copy of the joint next to the original. It shares the original's animation, so it moves with it. Meshes stay on the original. |
 | **Duplicate with children** | The same, for the joint and every joint below it. |
 | **Remove (parts and children move to the parent)** | Skin weights and mesh parts of the bone go to its parent. Child bones are re-parented and keep their animation: their motion is baked on every frame of every animation (HSD: float FOBJ tracks; PBR: 60 fps sampled tracks, the format the game uses). |
@@ -169,6 +180,7 @@ Command line (edits run in order; a bone is an index or a name from `fsysview bo
 ```
 fsysview bones pkx_groudon.fsys                                   list the skeleton
 fsysview bones pkx_483.fsys out.fsys --rename neck_a NeckA --add head_a horn_tip --at 0,5,0 --rot 0,0,30
+fsysview bones pkx_488.fsys out.fsys --insert-parent cresselia trans_root --insert-parent neck neck_base --at-bone
 fsysview bones pkx_lugia.fsys out.fsys --duplicate-tree JOBJ_64 --as wing_copy --remove JOBJ_70 --remove-delete JOBJ_10
           options: --entry N, --this-entry-only (PBR: do not mirror the edit to the shiny / normal twin)
 ```
@@ -191,8 +203,8 @@ How it was checked:
   - world matrices at rest and on 7 frames of every animation;
   - skinned triangles at rest, in the bind pose and on animation frames;
   - expected bone and triangle counts.
-- It ran on every bone of all eight samples with remove, remove + delete parts, duplicate, duplicate with children, add and rename: 4,080 edits.
-  - Results: 3,969 passed and none failed. The other 111 were the documented refusals (root bones, hidden mesh joints, PBR mesh nodes and PBR `root`).
+- It ran on every bone of all nine samples (the original eight plus Cresselia) with remove, remove + delete parts, duplicate, duplicate with children, add, rename, insert parent at the identity, and insert parent with a rotation, offset and scale: 5,768 edits.
+  - Results: 5,638 passed and none failed. The other 130 were the documented refusals (root bones, hidden mesh joints, PBR mesh nodes, and PBR joints with no joint above to take their weights, e.g. `root` and Cresselia's `hips`).
   - Approximated runs: only the non-uniform-scale cases, which are reported as notes.
 - Edited models also pass the BRRES checker (rest and animated CHR0 poses) and the glTF pose check.
 - **Not tested on hardware:** the results have not been run on a console or emulator. New data is appended in the same formats the game files use; the game's own loader may still be stricter about details that can't be checked here.
@@ -228,6 +240,7 @@ fsysview shaders <file> <dir>                 decompiled TEV listing + GLSL per 
 fsysview repack <file> out.fsys                rebuild + verify
 fsysview bones <file> [out.fsys EDITS...]      list the skeleton, or rename / add / duplicate / remove bones
                                                (--rename B NAME, --add PARENT NAME [--at X,Y,Z --rot X,Y,Z --scale X,Y,Z],
+                                                --insert-parent B NAME [--at ... | --at-bone],
                                                 --duplicate B, --duplicate-tree B [--as NAME], --remove B, --remove-delete B)
 fsysview brawl <file> out.brres [--entry N] [--name NAME] [--no-anims] [--rest-pose]
                                                Brawl BRRES: MDL0 v9 + shaders, TEX0/PLT0, CHR0 v4, SRT0 v4,

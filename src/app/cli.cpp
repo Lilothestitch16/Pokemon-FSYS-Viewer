@@ -50,6 +50,10 @@ static void usage() {
         "                                          an index or a name as listed):\n"
         "      --rename BONE NAME\n"
         "      --add PARENT NAME [--at X,Y,Z] [--rot X,Y,Z (degrees)] [--scale X,Y,Z]\n"
+        "      --insert-parent BONE NAME [--at X,Y,Z] [--rot X,Y,Z] [--scale X,Y,Z] | [--at-bone]\n"
+        "                                          new bone between BONE and its parent (transform relative to\n"
+        "                                          the old parent; --at-bone: at BONE's position); BONE keeps\n"
+        "                                          its world transform and animation\n"
         "      --duplicate BONE [--as NAME]        copy the joint (keeps its animation)\n"
         "      --duplicate-tree BONE [--as NAME]   copy the joint and all joints below it\n"
         "      --remove BONE                       its mesh parts and child bones move to the parent\n"
@@ -280,7 +284,17 @@ int runCli(const std::vector<std::string>& a) {
                 if (o == "--this-entry-only") continue;
                 BoneEdit be;
                 auto arg = [&]() -> const std::string& { if (i + 1 >= a.size()) throw FormatError(o + " needs an argument"); return a[++i]; };
-                if (o == "--rename") { be.op = BoneEdit::Op::Rename; be.bone = boneArg(arg()); be.name = arg(); }
+                if (o == "--insert-parent") {
+                    be.op = BoneEdit::Op::InsertParent; be.bone = boneArg(arg()); be.name = arg();
+                    while (i + 1 < a.size()) {
+                        const std::string& n = a[i + 1];
+                        if (n == "--at") { ++i; be.trans = vec3(arg()); }
+                        else if (n == "--rot") { ++i; Vec3 r = vec3(arg()); be.rot = r * (3.14159265358979f / 180.f); }
+                        else if (n == "--scale") { ++i; be.scale = vec3(arg()); }
+                        else if (n == "--at-bone") { ++i; be.atBone = true; }
+                        else break;
+                    }
+                } else if (o == "--rename") { be.op = BoneEdit::Op::Rename; be.bone = boneArg(arg()); be.name = arg(); }
                 else if (o == "--add") {
                     be.op = BoneEdit::Op::Add; be.bone = boneArg(arg()); be.name = arg();
                     while (i + 2 < a.size() + 1 && i + 1 < a.size()) {
