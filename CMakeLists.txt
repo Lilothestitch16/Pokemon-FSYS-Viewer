@@ -27,6 +27,10 @@ add_library(fsyscore STATIC
   src/formats/hsd.cpp
   src/formats/pkx.cpp
   src/formats/sdr.cpp
+  src/formats/datfile.cpp
+  src/edit/bone_edit.cpp
+  src/edit/bone_edit_hsd.cpp
+  src/edit/bone_edit_sdr.cpp
   src/scene/scene.cpp
   src/scene/document.cpp
   src/scene/tev.cpp

@@ -122,33 +122,9 @@ void setData(Buf& b, const Group& g, size_t i, size_t target) { b.put32(g.dataPo
 
 // ============================================================== math helpers
 void toEulerDeg(const Mat4& Min, Vec3& s, Vec3& rDeg, Vec3& t) {
-    t = Min.translation();
-    Vec3 c0{Min.at(0, 0), Min.at(1, 0), Min.at(2, 0)}, c1{Min.at(0, 1), Min.at(1, 1), Min.at(2, 1)},
-        c2{Min.at(0, 2), Min.at(1, 2), Min.at(2, 2)};
-    s = {length(c0), length(c1), length(c2)};
-    if (dot(cross(c0, c1), c2) < 0) s.x = -s.x;  // mirrored: a0 = c0 / s.x flips the axis back
-    if (std::fabs(s.x) < 1e-6f) s.x = 0;
-    // rotation columns; a collapsed (zero-scale) axis is rebuilt from the other two
-    Vec3 a0 = s.x != 0 ? c0 * (1 / s.x) : Vec3(), a1 = s.y != 0 ? c1 * (1 / s.y) : Vec3(), a2 = s.z != 0 ? c2 * (1 / s.z) : Vec3();
-    const float tiny = 1e-6f;
-    int zeros = (std::fabs(s.x) < tiny) + (std::fabs(s.y) < tiny) + (std::fabs(s.z) < tiny);
-    if (zeros >= 2) { a0 = {1, 0, 0}; a1 = {0, 1, 0}; a2 = {0, 0, 1}; }
-    else if (std::fabs(s.x) < tiny) a0 = normalize(cross(a1, a2));
-    else if (std::fabs(s.y) < tiny) a1 = normalize(cross(a2, a0));
-    else if (std::fabs(s.z) < tiny) a2 = normalize(cross(a0, a1));
-    float r[3][3];
-    for (int i = 0; i < 3; ++i) { r[i][0] = a0[i]; r[i][1] = a1[i]; r[i][2] = a2[i]; }
-    // R = Rz * Ry * Rx
-    float sy = std::clamp(-r[2][0], -1.f, 1.f);
-    float y = std::asin(sy), x, z;
-    if (std::fabs(sy) < 0.99999f) {
-        x = std::atan2(r[2][1], r[2][2]);
-        z = std::atan2(r[1][0], r[0][0]);
-    } else {  // gimbal lock
-        x = std::atan2(-r[1][2], r[1][1]);
-        z = 0;
-    }
-    rDeg = {x * kRad2Deg, y * kRad2Deg, z * kRad2Deg};
+    Vec3 r;
+    decomposeEuler(Min, s, r, t);
+    rDeg = {r.x * kRad2Deg, r.y * kRad2Deg, r.z * kRad2Deg};
 }
 float nearestAngle(float a, float ref) {
     while (a - ref > 180.f) a -= 360.f;
@@ -582,6 +558,9 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
     // optional name prefixes (bones: MDL0, CHR0, VIS0; materials: MDL0, shaders, SRT0, PAT0, CLR0)
     std::string bonePrefix = opt.bonePrefix.empty() ? "" : sanitize(opt.bonePrefix, "");
     std::string matPrefix = opt.materialPrefix.empty() ? "" : sanitize(opt.materialPrefix, "");
+    // optional MDL0 array name prefixes (vertex, normal and colour sets; SHP0 uses the vertex names)
+    auto pre = [&](const std::string& p) { return p.empty() ? std::string() : sanitize(p, ""); };
+    std::string vtxPrefix = pre(opt.vertexPrefix), nrmPrefix = pre(opt.normalPrefix), clrPrefix = pre(opt.colorPrefix);
 
     // ---------------------------------------------------------- skeleton
     Pose rest;
@@ -668,6 +647,27 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
     std::vector<OutObject> objs;
     std::vector<bool> boneHasGeometry(nb, false), boneWeighted(nb, false);
     {
+        // meshes whose envelope matrix (owner joint relative to its skeleton) changes in an animation
+        std::set<int> movingPre;
+        if (opt.animations) {
+            std::vector<int> withPre;
+            for (size_t mi = 0; mi < m.meshes.size(); ++mi) if (m.meshes[mi].preBone >= 0) withPre.push_back(int(mi));
+            if (!withPre.empty()) {
+                std::vector<Mat4> base;
+                for (int mi : withPre) base.push_back(meshPreMatrix(m, m.meshes[mi], rest));
+                Pose ap;
+                for (const Animation& A : m.anims)
+                    for (float f = 0; f < A.frameCount; f += 4) {
+                        evaluatePose(m, &A, f, ap);
+                        for (size_t k = 0; k < withPre.size(); ++k) {
+                            if (movingPre.count(withPre[k])) continue;
+                            Mat4 q = meshPreMatrix(m, m.meshes[withPre[k]], ap);
+                            for (int e = 0; e < 16; ++e)
+                                if (std::fabs(q.m[e] - base[k].m[e]) > 1e-3f) { movingPre.insert(withPre[k]); break; }
+                        }
+                    }
+            }
+        }
         std::set<std::string> used;
         for (size_t mi = 0; mi < m.meshes.size(); ++mi) {
             const Mesh& me = m.meshes[mi];
@@ -682,17 +682,8 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
             // envelope meshes enter the skeleton's space through this matrix (sysdolphin);
             // NW4R has no such per-mesh matrix, so it is baked at the exported pose
             Mat4 pre = me.preBone >= 0 ? meshPreMatrix(m, me, rest) : Mat4();
-            if (me.preBone >= 0 && opt.animations) {
-                Pose ap;
-                float worst = 0;
-                for (const Animation& A : m.anims)
-                    for (float f : {0.f, A.frameCount * 0.5f}) {
-                        evaluatePose(m, &A, f, ap);
-                        Mat4 q = meshPreMatrix(m, me, ap);
-                        for (int k = 0; k < 16; ++k) worst = std::max(worst, std::fabs(q.m[k] - pre.m[k]));
-                    }
-                if (worst > 1e-3f) rep.warnings.push_back("mesh " + me.name + ": its envelope space moves during animations; baked at the rest pose");
-            }
+            if (me.preBone >= 0 && movingPre.count(int(mi)))
+                rep.warnings.push_back("mesh " + me.name + ": its owner joint moves during animations (NW4R has no per-mesh matrix); baked at the exported pose");
             std::vector<Mat4> mv(me.verts.size());  // source vertex -> exported array space
             for (size_t vi = 0; vi < me.verts.size(); ++vi) {
                 const Vertex& v = me.verts[vi];
@@ -734,7 +725,15 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
                         if (it == inflIndex.end()) { idx = int(influences.size()); influences.push_back(inf); inflIndex[key] = idx; }
                         else idx = it->second;
                         for (auto& [b, w] : inf.w) boneWeighted[b] = true;
-                        // bind-space position; NW4R skins with world * stored inverse bind matrix
+                        // NW4R skins with world * stored inverse bind matrix. With a T-posed
+                        // MDL0 the stored binds are the T-pose itself, so the vertex is its
+                        // skinned T-pose position; otherwise the game's bind space is kept.
+                        if (opt.tPose) {
+                            Mat4 S = Mat4::zero();
+                            for (int k = 0; k < v.nInf; ++k)
+                                if (size_t(v.bone[k]) < nb) S = S + rest.skin[v.bone[k]] * v.weight[k];
+                            M = S * pre;
+                        }
                         ov.node = int(nb) + idx;
                     }
                 }
@@ -815,7 +814,29 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
                     for (auto& mn : o.morphNrm) pick(mn);
                     for (auto& t : o.tri) t = remap[t];
                 }
+                // Triangles that can never cover a pixel: a repeated vertex, or zero area
+                // with all three corners on the same matrix node and no morph targets
+                // (they move rigidly together, so the area stays zero in every pose).
+                std::vector<uint32_t> kept;
+                for (size_t t = 0; t + 2 < o.tri.size(); t += 3) {
+                    uint32_t a = o.tri[t], b2 = o.tri[t + 1], c = o.tri[t + 2];
+                    bool degenerate = a == b2 || b2 == c || a == c;
+                    auto together = [&](uint32_t u, uint32_t w) {  // same node and place, no morphs: never separate
+                        return o.morphPos.empty() && o.v[u].node == o.v[w].node && o.v[u].pos.x == o.v[w].pos.x &&
+                               o.v[u].pos.y == o.v[w].pos.y && o.v[u].pos.z == o.v[w].pos.z;
+                    };
+                    degenerate = degenerate || together(a, b2) || together(b2, c) || together(a, c);
+                    if (!degenerate && o.morphPos.empty() && o.v[a].node == o.v[b2].node && o.v[b2].node == o.v[c].node) {
+                        Vec3 n = cross(o.v[b2].pos - o.v[a].pos, o.v[c].pos - o.v[a].pos);
+                        float scale = std::max({length(o.v[b2].pos - o.v[a].pos), length(o.v[c].pos - o.v[a].pos), 1e-6f});
+                        degenerate = length(n) <= 1e-7f * scale * scale;
+                    }
+                    if (degenerate) { ++rep.degenerateRemoved; continue; }
+                    kept.insert(kept.end(), {a, b2, c});
+                }
+                o.tri = std::move(kept);
             }
+            if (o.tri.empty()) continue;
             objs.push_back(std::move(o));
         }
     }
@@ -1199,7 +1220,7 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
     // properties
     size_t propsAt = b.pos();
     size_t facepoints = 0, tris = 0;
-    for (auto& o : objs) { tris += o.tri.size() / 3; facepoints += o.tri.size(); }
+    for (auto& o : objs) { tris += o.tri.size() / 3; facepoints += o.tri.size(); }  // patched after the objects are written
     bool anyWeighted = false, anyTexMtx = false;
     for (auto& o : objs) { anyWeighted |= o.singleNode < 0; anyTexMtx |= o.texMtx; }
     Vec3 bbMin = m.bboxMin, bbMax = m.bboxMax;
@@ -1233,14 +1254,17 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
     // arrays are named after the source mesh (unique per group), UV sets are
     // "#0", "#1", ...; shape targets are "<array>_shape<k>".
     std::set<std::string> usedArr;
+    std::vector<std::string> arrBase(objs.size());  // array names before the optional prefixes
     for (size_t i = 0; i < objs.size(); ++i) {
         const std::string& mn = m.meshes[objs[i].srcMesh].name;
         std::string an = uniqueName(usedArr, sanitize(mn, "mesh" + std::to_string(objs[i].srcMesh)));
         if (an.rfind("polygon", 0) == 0) an = uniqueName(usedArr, "mesh_" + an);  // never look like an object name
-        objs[i].vtxName = objs[i].nrmName = an;
-        oa[i].vtx = int(vtxNames.size()); vtxNames.push_back(an);
-        oa[i].nrm = int(nrmNames.size()); nrmNames.push_back(an);
-        if (objs[i].hasColor) { oa[i].clr = int(clrNames.size()); clrNames.push_back(an); }
+        arrBase[i] = an;
+        objs[i].vtxName = vtxPrefix + an;
+        objs[i].nrmName = nrmPrefix + an;
+        oa[i].vtx = int(vtxNames.size()); vtxNames.push_back(vtxPrefix + an);
+        oa[i].nrm = int(nrmNames.size()); nrmNames.push_back(nrmPrefix + an);
+        if (objs[i].hasColor) { oa[i].clr = int(clrNames.size()); clrNames.push_back(clrPrefix + an); }
         for (size_t u = 0; u < objs[i].uvSets.size(); ++u) {
             if (objs[i].uvSets[u].empty()) { oa[i].uv.push_back(-1); continue; }
             oa[i].uv.push_back(int(uvNames.size()));
@@ -1251,9 +1275,9 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
     std::vector<std::vector<int>> morphVtx(objs.size()), morphNrm(objs.size());  // array indices of shape targets
     for (size_t i = 0; i < objs.size(); ++i)
         for (size_t k = 0; k < objs[i].morphPos.size(); ++k) {
-            std::string n = uniqueName(usedArr, objs[i].vtxName + "_shape" + std::to_string(k));
-            morphVtx[i].push_back(int(vtxNames.size())); vtxNames.push_back(n);
-            morphNrm[i].push_back(int(nrmNames.size())); nrmNames.push_back(n);
+            std::string n = uniqueName(usedArr, arrBase[i] + "_shape" + std::to_string(k));
+            morphVtx[i].push_back(int(vtxNames.size())); vtxNames.push_back(vtxPrefix + n);
+            morphNrm[i].push_back(int(nrmNames.size())); nrmNames.push_back(nrmPrefix + n);
         }
     for (auto& om : mats) { matNames.push_back(om.name); shdNames.push_back(om.name + "_shd"); }
     Group gVtx = writeGroup(b, fx, vtxNames); setSection(2, gVtx);
@@ -1328,6 +1352,7 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
             // bones without one (their skin matrix is the plain world matrix)
             Mat4 Wi;
             if (noBones) Wi = Mat4();
+            else if (opt.tPose) Wi = rest.world[i].inverse();  // T-posed MDL0: SRT, bind and inverse bind agree
             else if (m.bones[i].hasInvBind) Wi = m.bones[i].invBind;
             else if (boneWeighted[i]) Wi = Mat4();
             else Wi = rest.world[i].inverse();
@@ -1654,6 +1679,7 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
         b.u32(uint32_t(oi));
         b.u32(uint32_t(facepoints)); b.u32(uint32_t(o.tri.size() / 3));
         rep.facepoints += int(facepoints);
+        rep.triangles += int(o.tri.size() / 3);
         b.u16(uint32_t(oa[oi].vtx)); b.u16(uint32_t(oa[oi].nrm));
         b.u16(uint32_t(o.hasColor ? oa[oi].clr : 0xFFFF)); b.u16(0xFFFF);
         int uu = 0;
@@ -1677,6 +1703,10 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
         b.d.insert(b.d.end(), pb.d.begin(), pb.d.end());
         ++rep.objects;
     }
+
+    // MDL0 totals: the facepoints and triangles actually written (strips send fewer facepoints)
+    b.put32(propsAt + 0x10, uint32_t(rep.facepoints));
+    b.put32(propsAt + 0x14, uint32_t(rep.triangles));
 
     // ---- vertex arrays
     auto arrayHeader = [&](size_t at, size_t hdrLen, const std::string& name, int index) {

@@ -40,7 +40,7 @@ void exportObj(const Model& m, const std::string& objPath, const Animation* anim
     exportTextures(m, (dir / (base + "_textures")).string());
 
     Pose pose;
-    if (tpose) tPose(m, pose);
+    if (tpose && !anim) tPose(m, pose);  // an explicit animation frame wins over the T-pose
     else evaluatePose(m, anim, frame, pose);
     std::ofstream obj(objPath), mtl((dir / mtlName).string());
     if (!obj || !mtl) throw FormatError("cannot write " + objPath);

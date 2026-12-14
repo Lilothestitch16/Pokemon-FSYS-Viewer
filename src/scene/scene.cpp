@@ -316,9 +316,12 @@ Mat4 meshPreMatrix(const Model& m, const Mesh& mesh, const Pose& p) {
     while (x >= 0 && !(m.bones[x].flags & (SKELETON | SKELETON_ROOT))) x = m.bones[x].parent;
     const Bone& ob = m.bones[o];
     if (x < 0 || x == o) return ob.hasInvBind ? ob.invBind.inverse() : p.world[o];
-    if (m.bones[x].flags & SKELETON_ROOT) return p.world[x].inverse() * p.world[o];
-    Mat4 xe = m.bones[x].hasInvBind ? p.world[x] * m.bones[x].invBind : p.world[x];
-    return xe.inverse() * p.world[o];
+    // x is an ancestor of the owner, so inverse(world x) * world owner is the chain
+    // of local transforms between them: exact even when x collapses to zero scale
+    Mat4 rel;
+    for (int j = o; j >= 0 && j != x; j = m.bones[j].parent) rel = p.local[j] * rel;
+    if (m.bones[x].flags & SKELETON_ROOT) return rel;
+    return m.bones[x].hasInvBind ? m.bones[x].invBind.inverse() * rel : rel;  // inverse(world x * env x) * world owner
 }
 
 void Model::computeBounds() {

@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 
 #include "app.h"
@@ -26,10 +27,11 @@ static void usage() {
         "  fsysview info <file> [-v]               summary (-v: textures, materials, meshes, anims, bones)\n"
         "  fsysview extract <file> <dir>           write decompressed archive entries\n"
         "  fsysview textures <file> <dir>          export every texture as PNG\n"
-        "  fsysview export <file> <out.glb|.obj> [--entry N] [--anim N --frame F] [--tpose]\n"
+        "  fsysview export <file> <out.glb|.obj> [--entry N] [--anim N --frame F] [--rest-pose]\n"
         "                                          glTF 2.0 (skeleton, skin, materials, textures, animations) or OBJ\n"
-        "  fsysview brawl <file> <out.brres> [--entry N] [--name NAME] [--tpose] [--no-anims]\n"
+        "  fsysview brawl <file> <out.brres> [--entry N] [--name NAME] [--rest-pose] [--no-anims]\n"
         "                  [--bone-prefix TEXT] [--material-prefix TEXT] [--tristrip]\n"
+        "                  [--vertex-prefix TEXT] [--normal-prefix TEXT] [--color-prefix TEXT] [--array-prefix TEXT (all three)]\n"
         "                  [--no-chr0] [--no-srt0] [--no-pat0] [--no-clr0] [--no-vis0] [--no-shp0] [--only chr0,srt0,...]\n"
         "                                          convert to Super Smash Bros. Brawl: MDL0 v9 (materials,\n"
         "                                          compiled TEV shaders), TEX0/PLT0, CHR0 v4, SRT0 v4,\n"
@@ -42,9 +44,22 @@ static void usage() {
         "  fsysview shaders <file> <dir>           decompile every material's shader: TEV stage listing\n"
         "                                          (.tev.txt) and the generated GLSL (.frag.glsl)\n"
         "  fsysview repack <file> <out>            rebuild/recompress the archive (round-trip test)\n"
+        "  fsysview bones <file> [--entry N]       list the bones (index, name, kind) as a tree\n"
+        "  fsysview bones <file> <out> [--entry N] EDIT...\n"
+        "                                          edit the skeleton and save (edits run in order; BONE is\n"
+        "                                          an index or a name as listed):\n"
+        "      --rename BONE NAME\n"
+        "      --add PARENT NAME [--at X,Y,Z] [--rot X,Y,Z (degrees)] [--scale X,Y,Z]\n"
+        "      --duplicate BONE [--as NAME]        copy the joint (keeps its animation)\n"
+        "      --duplicate-tree BONE [--as NAME]   copy the joint and all joints below it\n"
+        "      --remove BONE                       its mesh parts and child bones move to the parent\n"
+        "                                          (children keep their animation)\n"
+        "      --remove-delete BONE                as --remove, but triangles weighted only to BONE are deleted\n"
+        "      --this-entry-only                   by default every model entry with the same skeleton\n"
+        "                                          (e.g. the normal and shiny PBR models) gets the edits too\n"
 #ifdef FSYSVIEW_GUI
         "  fsysview render <file> <out.png> [--entry N] [--anim N] [--frame F] [--size W H]\n"
-        "                  [--yaw D] [--pitch D] [--shiny] [--skeleton] [--wire] [--tpose]\n"
+        "                  [--yaw D] [--pitch D] [--shiny] [--skeleton] [--wire] [--rest-pose]\n"
 #endif
     );
 }
@@ -63,8 +78,9 @@ int runCli(const std::vector<std::string>& a) {
         auto need = [&](size_t n) { if (a.size() < n) { usage(); throw FormatError("missing arguments"); } };
         int entry = -1, anim = -1;
         float frame = 0;
-        bool tpose = false;
-        for (auto& s_ : a) if (s_ == "--tpose") tpose = true;
+        // T-pose is the default; --rest-pose (or --no-tpose) uses the rest pose instead
+        bool tpose = true;
+        for (auto& s_ : a) if (s_ == "--rest-pose" || s_ == "--no-tpose") tpose = false;
         for (size_t i = 1; i + 1 < a.size(); ++i) {
             if (a[i] == "--entry") entry = std::stoi(a[i + 1]);
             if (a[i] == "--anim") anim = std::stoi(a[i + 1]);
@@ -118,7 +134,7 @@ int runCli(const std::vector<std::string>& a) {
             std::string ext = fs::path(out).extension().string();
             if (ext == ".obj") {
                 const Animation* an = anim >= 0 && size_t(anim) < m.anims.size() ? &m.anims[anim] : nullptr;
-                exportObj(m, out, an, frame, tpose);
+                exportObj(m, out, an, frame, tpose && !an);  // an explicit --anim frame wins
             } else {
                 exportGltf(m, out, true, tpose);
             }
@@ -150,14 +166,19 @@ int runCli(const std::vector<std::string>& a) {
                 if (a[i] == "--bone-prefix" && i + 1 < a.size()) bo.bonePrefix = a[i + 1];
                 if (a[i] == "--tristrip") bo.triStrip = true;
                 if (a[i] == "--material-prefix" && i + 1 < a.size()) bo.materialPrefix = a[i + 1];
+                if (a[i] == "--vertex-prefix" && i + 1 < a.size()) bo.vertexPrefix = a[i + 1];
+                if (a[i] == "--normal-prefix" && i + 1 < a.size()) bo.normalPrefix = a[i + 1];
+                if (a[i] == "--color-prefix" && i + 1 < a.size()) bo.colorPrefix = a[i + 1];
+                if (a[i] == "--array-prefix" && i + 1 < a.size()) bo.vertexPrefix = bo.normalPrefix = bo.colorPrefix = a[i + 1];
                 if (a[i] == "--tev-test" && i + 1 < a.size()) bo.tevTestPath = a[i + 1];
             }
             BrresReport r = exportBrres(*d->models[e].model, d->entryData(e), a[2], bo);
             std::printf("wrote %s: MDL0 v9 (%d bones, %d objects, %d materials/shaders, up to %d TEV stages), "
                         "%d TEX0, %d PLT0, %d CHR0, %d SRT0, %d PAT0, %d CLR0, %d VIS0, %d SHP0\n", a[2].c_str(), r.bones,
                         r.objects, r.materials, r.maxStages, r.textures, r.palettes, r.chr0, r.srt0, r.pat0, r.clr0, r.vis0, r.shp0);
-            std::printf("  geometry: %d vertex indices sent%s\n", r.facepoints, bo.triStrip ? (", " + std::to_string(r.strips) + " triangle strips").c_str() : " (triangle lists)");
+            std::printf("  geometry: %d triangles, %d vertex indices sent%s\n", r.triangles, r.facepoints, bo.triStrip ? (", " + std::to_string(r.strips) + " triangle strips").c_str() : " (triangle lists)");
             if (r.weldedVertices) std::printf("  %d identical vertices merged\n", r.weldedVertices);
+            if (r.degenerateRemoved) std::printf("  %d degenerate (zero-area) triangles removed\n", r.degenerateRemoved);
             if (r.duplicateTextures) std::printf("  %d duplicate texture(s) merged\n", r.duplicateTextures);
             for (auto& w : r.warnings) std::printf("  warning: %s\n", w.c_str());
             return 0;
@@ -219,11 +240,78 @@ int runCli(const std::vector<std::string>& a) {
             std::printf("repacked to %s (%s)\n", a[2].c_str(), same ? "verified identical contents" : "MISMATCH");
             return same ? 0 : 2;
         }
+        if (cmd == "bones") {
+            need(2);
+            auto d = Document::open(a[1]);
+            int e = pickEntry(*d, entry);
+            if (e < 0 || !d->models[size_t(e)].model) throw FormatError("no model entry");
+            auto kindName = [](BoneKind k) {
+                switch (k) { case BoneKind::HsdJoint: return "joint"; case BoneKind::SdrJoint: return "joint"; case BoneKind::SdrNull: return "null";
+                             case BoneKind::SdrMesh: return "mesh"; default: return "other"; }
+            };
+            bool editing = a.size() > 2 && a[2].rfind("--", 0) != 0;
+            if (!editing) {
+                const Model& m = *d->models[size_t(e)].model;
+                std::printf("entry %d: %zu bones\n", e, m.bones.size());
+                std::function<void(int, int)> pr = [&](int b, int depth) {
+                    const Bone& bn = m.bones[size_t(b)];
+                    std::printf("%4d  %*s%s  (%s%s)\n", b, depth * 2, "", bn.name.c_str(), kindName(bn.kind), bn.hidden ? ", hidden" : "");
+                    for (int c : bn.children) pr(c, depth + 1);
+                };
+                for (size_t i = 0; i < m.bones.size(); ++i) if (m.bones[i].parent < 0) pr(int(i), 0);
+                return 0;
+            }
+            auto vec3 = [](const std::string& s) {
+                Vec3 v;
+                if (std::sscanf(s.c_str(), "%f,%f,%f", &v.x, &v.y, &v.z) != 3) throw FormatError("expected X,Y,Z: " + s);
+                return v;
+            };
+            auto boneArg = [&](const std::string& key) {
+                int b = findBone(*d->models[size_t(e)].model, key);
+                if (b < 0) throw FormatError("no bone '" + key + "' (see: fsysview bones <file>)");
+                return b;
+            };
+            int edits = 0;
+            bool thisEntryOnly = false;
+            for (auto& x : a) if (x == "--this-entry-only") thisEntryOnly = true;
+            for (size_t i = 3; i < a.size(); ++i) {
+                const std::string& o = a[i];
+                if (o == "--entry") { ++i; continue; }
+                if (o == "--this-entry-only") continue;
+                BoneEdit be;
+                auto arg = [&]() -> const std::string& { if (i + 1 >= a.size()) throw FormatError(o + " needs an argument"); return a[++i]; };
+                if (o == "--rename") { be.op = BoneEdit::Op::Rename; be.bone = boneArg(arg()); be.name = arg(); }
+                else if (o == "--add") {
+                    be.op = BoneEdit::Op::Add; be.bone = boneArg(arg()); be.name = arg();
+                    while (i + 2 < a.size() + 1 && i + 1 < a.size()) {
+                        const std::string& n = a[i + 1];
+                        if (n == "--at") { ++i; be.trans = vec3(arg()); }
+                        else if (n == "--rot") { ++i; Vec3 r = vec3(arg()); be.rot = r * (3.14159265358979f / 180.f); }
+                        else if (n == "--scale") { ++i; be.scale = vec3(arg()); }
+                        else break;
+                    }
+                } else if (o == "--duplicate" || o == "--duplicate-tree") {
+                    be.op = BoneEdit::Op::Duplicate; be.bone = boneArg(arg()); be.withChildren = o == "--duplicate-tree";
+                    if (i + 1 < a.size() && a[i + 1] == "--as") { ++i; be.name = arg(); }
+                } else if (o == "--remove" || o == "--remove-delete") {
+                    be.op = BoneEdit::Op::Remove; be.bone = boneArg(arg());
+                    be.mode = o == "--remove" ? RemoveMode::MoveToParent : RemoveMode::DeleteParts;
+                } else throw FormatError("unknown bones option " + o);
+                BoneEditResult r = d->editBones(e, be, !thisEntryOnly);
+                std::printf("%s\n", r.message.c_str());
+                for (auto& w : r.warnings) std::printf("  note: %s\n", w.c_str());
+                ++edits;
+            }
+            if (!edits) throw FormatError("no edits given");
+            d->save(a[2]);
+            std::printf("saved %s\n", a[2].c_str());
+            return 0;
+        }
 #ifdef FSYSVIEW_GUI
         if (cmd == "render") {
             need(3);
             RenderOptions o;
-            o.entry = entry; o.anim = anim; o.frame = frame; o.tpose = tpose;
+            o.entry = entry; o.anim = anim; o.frame = frame; o.tpose = tpose && anim < 0;
             for (size_t i = 3; i < a.size(); ++i) {
                 if (a[i] == "--size" && i + 2 < a.size()) { o.width = std::stoi(a[i + 1]); o.height = std::stoi(a[i + 2]); }
                 if (a[i] == "--yaw" && i + 1 < a.size()) o.yaw = std::stof(a[i + 1]);

@@ -148,18 +148,23 @@ struct App {
     Camera cam;
     Pose pose;
     int anim = -1;
-    bool tposeOn = false;  // show the bind (T) pose
+    bool tposeOn = true;   // show the bind (T) pose (default when the model has one)
     BrresOptions brawlOpt;  // which Brawl animation files to write
-    char bonePrefixBuf[64] = "", matPrefixBuf[64] = "";
+    char bonePrefixBuf[64] = "", matPrefixBuf[64] = "", vtxPrefixBuf[64] = "", nrmPrefixBuf[64] = "", clrPrefixBuf[64] = "";
     float frame = 0;
     bool playing = true, loop = true;
     float speed = 1.f;
     Sel sel = Sel::None;
     int selIdx = -1, selSub = -1;
     int selCurveTrack = -1, selCurve = -1;
-    struct Snap { int entry; Bytes data; };
+    struct Snap { int entry; Bytes data; std::vector<std::pair<int, Bytes>> more; };
     std::vector<Snap> undo, redo;
     std::string status;
+    // skeleton editing
+    struct BoneDialog { bool open = false; BoneEdit::Op op = BoneEdit::Op::Rename; int bone = -1; char name[64] = ""; float t[3] = {0, 0, 0}, r[3] = {0, 0, 0}, s[3] = {1, 1, 1}; } boneDlg;
+    std::vector<std::string> lastBoneNotes;
+    bool boneEditAllMatching = true;  // also edit models with the same skeleton (normal + shiny)
+    std::string lastBoneEdit;
     FileDialog dlg;
     std::string pendingDrop;
     float texZoom = 1.f;
@@ -217,7 +222,11 @@ struct App {
         vs.selectedBone = vs.selectedMesh = vs.selectedMaterial = -1;
         anim = m && !m->anims.empty() ? 0 : -1;
         frame = 0;
-        if (m && reframe) cam.frame(*m);
+        tposeOn = m && hasTPose(*m);  // models open in their T-pose
+        if (m && reframe) {
+            if (tposeOn) { Pose tp; tPose(*m, tp); cam.frame(*m, &tp); }
+            else cam.frame(*m);
+        }
     }
 
     void refreshAfterEdit(bool textures) {
@@ -230,9 +239,11 @@ struct App {
         }
     }
 
-    void pushUndo() {
+    void pushUndo(const std::vector<int>& also = {}) {
         if (!doc || entry < 0) return;
-        undo.push_back({entry, doc->entryData(entry)});
+        Snap sn{entry, doc->entryData(entry), {}};
+        for (int e : also) sn.more.push_back({e, doc->entryData(e)});
+        undo.push_back(std::move(sn));
         if (undo.size() > 48) undo.erase(undo.begin());
         redo.clear();
     }
@@ -242,11 +253,110 @@ struct App {
         if (from.empty() || !doc) return;
         Snap s = std::move(from.back());
         from.pop_back();
-        to.push_back({s.entry, doc->entryData(s.entry)});
+        Snap back{s.entry, doc->entryData(s.entry), {}};
+        for (auto& [e, d] : s.more) back.more.push_back({e, doc->entryData(e)});
+        to.push_back(std::move(back));
+        for (auto& [e, d] : s.more) doc->replaceEntry(e, d);
         doc->replaceEntry(s.entry, s.data);
         if (s.entry != entry) selectEntry(s.entry, false);
         refreshAfterEdit(true);
         setStatus(isRedo ? "Redo" : "Undo");
+    }
+
+    // Skeleton edits run through the edit queue (they re-parse the model).
+    void boneEdit(BoneEdit e) {
+        queue([this, e] {
+            if (!doc || entry < 0) return;
+            std::vector<int> also = boneEditAllMatching ? doc->matchingSkeletons(entry) : std::vector<int>();
+            pushUndo(also);
+            try {
+                BoneEditResult r = doc->editBones(entry, e, boneEditAllMatching);
+                lastBoneEdit = r.message;
+                lastBoneNotes = r.warnings;
+                setStatus(r.message + (r.warnings.empty() ? "" : "  (" + std::to_string(r.warnings.size()) + " note(s) in the bone panel)"));
+                Model* m = model();
+                vs.selectedBone = -1;
+                sel = Sel::Entry; selIdx = entry;
+                if (m) {
+                    int nb = r.newBoneName.empty() ? -1 : findBone(*m, r.newBoneName);
+                    if (nb >= 0) { sel = Sel::Bone; selIdx = nb; vs.selectedBone = nb; }
+                }
+            } catch (...) {
+                undo.pop_back();
+                throw;
+            }
+        }, true);
+    }
+    void openBoneDialog(BoneEdit::Op op, int bone) {
+        const Model* m = model();
+        if (!m) return;
+        boneDlg = BoneDialog();
+        boneDlg.open = true;
+        boneDlg.op = op;
+        boneDlg.bone = bone;
+        std::string n = op == BoneEdit::Op::Rename ? m->bones[size_t(bone)].name : op == BoneEdit::Op::Add ? "new_bone" : m->bones[size_t(bone)].name + "_copy";
+        std::snprintf(boneDlg.name, sizeof boneDlg.name, "%s", n.c_str());
+    }
+    void removeBone(int bone, RemoveMode mode) {
+        BoneEdit e;
+        e.op = BoneEdit::Op::Remove;
+        e.bone = bone;
+        e.mode = mode;
+        boneEdit(e);
+    }
+    // right-click menu / inspector buttons
+    void boneMenuItems(int b) {
+        const Model* m = model();
+        if (!m) return;
+        bool root = m->bones[size_t(b)].parent < 0;
+        ImGui::TextDisabled("%s", m->bones[size_t(b)].name.c_str());
+        if (doc && !doc->matchingSkeletons(entry).empty()) {
+            ImGui::MenuItem("Edit matching models too (normal + shiny)", nullptr, &boneEditAllMatching);
+            ImGui::Separator();
+        }
+        if (ImGui::MenuItem("Rename...")) openBoneDialog(BoneEdit::Op::Rename, b);
+        if (ImGui::MenuItem("Add child bone...")) openBoneDialog(BoneEdit::Op::Add, b);
+        if (ImGui::MenuItem("Duplicate...", nullptr, false, !root)) openBoneDialog(BoneEdit::Op::Duplicate, b);
+        if (ImGui::MenuItem("Duplicate with children", nullptr, false, !root)) {
+            BoneEdit e; e.op = BoneEdit::Op::Duplicate; e.bone = b; e.withChildren = true; boneEdit(e);
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Remove (parts and children move to the parent)", nullptr, false, !root)) removeBone(b, RemoveMode::MoveToParent);
+        if (ImGui::MenuItem("Remove and delete the parts weighted only to it", nullptr, false, !root)) removeBone(b, RemoveMode::DeleteParts);
+    }
+    void boneDialog() {
+        if (boneDlg.open && !ImGui::IsPopupOpen("Bone##edit")) ImGui::OpenPopup("Bone##edit");
+        if (!ImGui::BeginPopupModal("Bone##edit", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+        const Model* m = model();
+        if (!m || boneDlg.bone < 0 || boneDlg.bone >= int(m->bones.size())) { boneDlg.open = false; ImGui::CloseCurrentPopup(); ImGui::EndPopup(); return; }
+        const std::string& target = m->bones[size_t(boneDlg.bone)].name;
+        bool add = boneDlg.op == BoneEdit::Op::Add;
+        ImGui::Text("%s %s", add ? "New child of" : boneDlg.op == BoneEdit::Op::Rename ? "Rename" : "Duplicate", target.c_str());
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        bool enter = ImGui::InputText("Name", boneDlg.name, sizeof boneDlg.name, ImGuiInputTextFlags_EnterReturnsTrue);
+        if (add) {
+            ImGui::TextDisabled("Rest pose relative to %s", target.c_str());
+            ImGui::DragFloat3("Position", boneDlg.t, 0.05f);
+            ImGui::DragFloat3("Rotation (deg)", boneDlg.r, 0.5f);
+            ImGui::DragFloat3("Scale", boneDlg.s, 0.01f);
+        }
+        if (boneDlg.op == BoneEdit::Op::Duplicate) ImGui::TextDisabled("The copy keeps the joint's animation; meshes stay with the original.");
+        bool ok = ImGui::Button("OK") || enter;
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) { boneDlg.open = false; ImGui::CloseCurrentPopup(); }
+        if (ok && boneDlg.name[0]) {
+            BoneEdit e;
+            e.op = boneDlg.op;
+            e.bone = boneDlg.bone;
+            e.name = boneDlg.name;
+            e.trans = {boneDlg.t[0], boneDlg.t[1], boneDlg.t[2]};
+            e.rot = Vec3(boneDlg.r[0], boneDlg.r[1], boneDlg.r[2]) * (kPi / 180.f);
+            e.scale = {boneDlg.s[0], boneDlg.s[1], boneDlg.s[2]};
+            boneEdit(e);
+            boneDlg.open = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
     }
 
     void saveTo(const std::string& path) {
@@ -352,6 +462,12 @@ struct App {
                 ImGui::InputTextWithHint("Bone name prefix", "e.g. gira_", bonePrefixBuf, sizeof bonePrefixBuf);
                 ImGui::SetNextItemWidth(160);
                 ImGui::InputTextWithHint("Material name prefix", "e.g. gira_", matPrefixBuf, sizeof matPrefixBuf);
+                ImGui::SetNextItemWidth(160);
+                ImGui::InputTextWithHint("Vertices name prefix", "e.g. gira_", vtxPrefixBuf, sizeof vtxPrefixBuf);
+                ImGui::SetNextItemWidth(160);
+                ImGui::InputTextWithHint("Normals name prefix", "e.g. gira_", nrmPrefixBuf, sizeof nrmPrefixBuf);
+                ImGui::SetNextItemWidth(160);
+                ImGui::InputTextWithHint("Colors name prefix", "e.g. gira_", clrPrefixBuf, sizeof clrPrefixBuf);
                 ImGui::PopItemFlag();
                 ImGui::EndMenu();
             }
@@ -366,6 +482,11 @@ struct App {
         if (ImGui::BeginMenu("Edit")) {
             if (ImGui::MenuItem("Undo", "Ctrl+Z", false, !undo.empty())) queue([this] { doUndo(false); }, true);
             if (ImGui::MenuItem("Redo", "Ctrl+Y", false, !redo.empty())) queue([this] { doUndo(true); }, true);
+            ImGui::Separator();
+            if (ImGui::BeginMenu("Selected bone", sel == Sel::Bone && model() && selIdx >= 0 && selIdx < int(model()->bones.size()))) {
+                boneMenuItems(selIdx);
+                ImGui::EndMenu();
+            }
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("View")) {
@@ -386,7 +507,7 @@ struct App {
                 ImGui::EndMenu();
             }
             ImGui::Separator();
-            if (ImGui::MenuItem("Frame model", "F") && model()) cam.frame(*model());
+            if (ImGui::MenuItem("Frame model", "F") && model()) cam.frame(*model(), tposeOn ? &pose : nullptr);
             ImGui::SliderFloat("Light yaw", &vs.lightYaw, -180, 180);
             ImGui::SliderFloat("Light pitch", &vs.lightPitch, -89, 89);
             ImGui::SliderFloat("Ambient", &vs.ambient, 0, 1.5f);
@@ -440,6 +561,7 @@ struct App {
             ImGui::TreePop();
         }
         if (ImGui::TreeNode("Bones", "Bones (%zu)", m->bones.size())) {
+            ImGui::TextDisabled("right-click a bone to edit the skeleton");
             std::function<void(int)> node = [&](int b) {
                 const Bone& bn = m->bones[b];
                 ImGuiTreeNodeFlags fl = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAvailWidth;
@@ -447,6 +569,11 @@ struct App {
                 if (sel == Sel::Bone && selIdx == b) fl |= ImGuiTreeNodeFlags_Selected;
                 bool open = ImGui::TreeNodeEx((void*)(intptr_t)(b + 1), fl, "%d %s%s", b, bn.name.c_str(), bn.hidden ? " (hidden)" : "");
                 if (ImGui::IsItemClicked()) { sel = Sel::Bone; selIdx = b; vs.selectedBone = b; }
+                if (ImGui::BeginPopupContextItem()) {
+                    sel = Sel::Bone; selIdx = b; vs.selectedBone = b;
+                    boneMenuItems(b);
+                    ImGui::EndPopup();
+                }
                 if (open) {
                     for (int c : bn.children) node(c);
                     ImGui::TreePop();
@@ -493,7 +620,7 @@ struct App {
                 char l[160];
                 std::snprintf(l, sizeof l, "%s  (%.0f f)", m->anims[i].name.c_str(), m->anims[i].frameCount);
                 if (ImGui::Selectable(l, sel == Sel::Anim && selIdx == int(i))) {
-                    sel = Sel::Anim; selIdx = int(i); anim = int(i); frame = 0; selCurveTrack = selCurve = -1;
+                    sel = Sel::Anim; selIdx = int(i); anim = int(i); frame = 0; selCurveTrack = selCurve = -1; tposeOn = false;
                 }
             }
             ImGui::TreePop();
@@ -543,6 +670,30 @@ struct App {
         if (ImGui::Button("Show weights")) { vs.debugMode = 4; vs.selectedBone = selIdx; }
         ImGui::SameLine();
         if (ImGui::Button("Shaded")) vs.debugMode = 0;
+        ImGui::Separator();
+        ImGui::TextDisabled("Skeleton (changes the file; Ctrl+Z undoes)");
+        if (doc && !doc->matchingSkeletons(entry).empty())
+            ImGui::Checkbox("Also edit matching models (normal + shiny)", &boneEditAllMatching);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Applies the same edit to every model entry in the archive\nwhose skeleton is identical to this one.");
+        bool root = b.parent < 0;
+        int bi = selIdx;
+        if (ImGui::Button("Rename...")) openBoneDialog(BoneEdit::Op::Rename, bi);
+        ImGui::SameLine();
+        if (ImGui::Button("Add child...")) openBoneDialog(BoneEdit::Op::Add, bi);
+        ImGui::BeginDisabled(root);
+        if (ImGui::Button("Duplicate...")) openBoneDialog(BoneEdit::Op::Duplicate, bi);
+        ImGui::SameLine();
+        if (ImGui::Button("Duplicate with children")) { BoneEdit e; e.op = BoneEdit::Op::Duplicate; e.bone = bi; e.withChildren = true; boneEdit(e); }
+        if (ImGui::Button("Remove: move parts to parent")) removeBone(bi, RemoveMode::MoveToParent);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Mesh parts and skin weights go to the parent bone;\nchild bones are re-parented and keep their animation.");
+        if (ImGui::Button("Remove: delete its parts")) removeBone(bi, RemoveMode::DeleteParts);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Triangles weighted only to this bone are deleted;\nthe rest behaves as with the other remove.");
+        ImGui::EndDisabled();
+        if (!lastBoneEdit.empty()) {
+            ImGui::Separator();
+            ImGui::TextWrapped("Last skeleton edit: %s", lastBoneEdit.c_str());
+            for (auto& n : lastBoneNotes) ImGui::BulletText("%s", n.c_str());
+        }
     }
 
     void inspectMesh(Model* m) {
@@ -806,7 +957,10 @@ struct App {
             ImGui::EndCombo();
         }
         ImGui::SameLine();
-        if (ImGui::Button(playing ? "Pause" : "Play", ImVec2(60, 0))) { playing = !playing; if (playing) tposeOn = false; }
+        if (ImGui::Button(playing && !tposeOn ? "Pause" : "Play", ImVec2(60, 0))) {
+            if (tposeOn) { tposeOn = false; playing = true; }  // leave the T-pose and play the animation
+            else playing = !playing;
+        }
         ImGui::SameLine();
         if (ImGui::Button("|<")) frame = 0;
         ImGui::SameLine();
@@ -836,6 +990,7 @@ struct App {
         ImGui::BulletText("Ctrl+O open, Ctrl+S save, Ctrl+Z undo, Ctrl+Y redo");
         ImGui::BulletText("Drop .fsys / .pkx / .dat / .sdr files onto the window to open them");
         ImGui::BulletText("Every value edit patches the file in place; Save re-compresses the archive.");
+        ImGui::BulletText("Right-click a bone (scene tree) to rename, add, duplicate or remove bones.");
         ImGui::End();
     }
 
@@ -853,11 +1008,14 @@ struct App {
                     BrresOptions bo = brawlOpt;
                     bo.bonePrefix = bonePrefixBuf;
                     bo.materialPrefix = matPrefixBuf;
+                    bo.vertexPrefix = vtxPrefixBuf;
+                    bo.normalPrefix = nrmPrefixBuf;
+                    bo.colorPrefix = clrPrefixBuf;
                     bo.tPose = tposeOn;  // T-pose shown -> T-posed MDL0
                     BrresReport r = exportBrres(*m, doc->entryData(entry), p, bo);
                     char buf[256];
-                    std::snprintf(buf, sizeof buf, "Wrote %s: %d bones, %d objects, %d materials, %d TEX0, %d CHR0, %d SRT0, %d PAT0, %d CLR0, %d VIS0, %d SHP0%s",
-                                  p.c_str(), r.bones, r.objects, r.materials, r.textures, r.chr0, r.srt0, r.pat0, r.clr0, r.vis0, r.shp0,
+                    std::snprintf(buf, sizeof buf, "Wrote %s: %d bones, %d objects, %d triangles, %d facepoints, %d materials, %d TEX0, %d CHR0, %d SRT0, %d PAT0, %d CLR0, %d VIS0, %d SHP0%s",
+                                  p.c_str(), r.bones, r.objects, r.triangles, r.facepoints, r.materials, r.textures, r.chr0, r.srt0, r.pat0, r.clr0, r.vis0, r.shp0,
                                   r.warnings.empty() ? "" : " (see console for warnings)");
                     for (auto& w : r.warnings) std::fprintf(stderr, "brres: %s\n", w.c_str());
                     setStatus(buf);
@@ -1020,6 +1178,7 @@ int runGui(const std::string& initialFile) {
         if (app.showDemo) ImGui::ShowDemoWindow(&app.showDemo);
         if (app.dlg.open && !ImGui::IsPopupOpen("##filedlg")) ImGui::OpenPopup("##filedlg");
         app.handleDialog();
+        app.boneDialog();
         app.keys();
         app.vpX = leftW; app.vpY = menuH; app.vpW = std::max(1.f, float(ww) - leftW - rightW); app.vpH = std::max(1.f, float(wh) - menuH - bottomH);
         app.mouse();

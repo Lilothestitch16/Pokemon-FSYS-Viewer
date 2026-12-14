@@ -1,9 +1,10 @@
 // Build: g++ -std=c++17 -Isrc tools/synthetic_anim_test.cpp -Lbuild -lfsyscore -o synthetic_anim_test
-// Run:   synthetic_anim_test pkx_kyogre.fsys out.brres refprefix [tpose]
+// Run:   synthetic_anim_test pkx_groudon.fsys out.brres refprefix [tpose]  (needs a joint that draws a rigid mesh)
 // Synthetic VIS0 / SHP0 / PAT0 test: adds morph targets, a morph track, a bone
 // that collapses to zero scale and an image-swap track to a real model, then
 // writes the BRRES and OBJ references of the same frames.
 #include <cstdio>
+#include <set>
 #include "export/brres.h"
 #include "export/exporters.h"
 #include "scene/document.h"
@@ -32,7 +33,12 @@ int main(int argc, char** argv) {
     A.morphs.push_back(mt);
     // 2) collapse the owner bone of another mesh between frames 20 and 40
     int victim = -1;
-    for (auto& ms : m.meshes) if (&ms != &me && ms.ownerBone > 0 && !m.bones[ms.ownerBone].hidden) { victim = ms.ownerBone; break; }
+    // a joint that draws a rigid / single-bound mesh (not an envelope mesh owner,
+    // whose motion NW4R cannot carry: see meshPreMatrix)
+    std::set<int> owners;
+    for (auto& ms : m.meshes) if (ms.preBone >= 0) owners.insert(ms.preBone);
+    for (auto& ms : m.meshes) if (&ms != &me && ms.ownerBone > 0 && ms.preBone < 0 && !owners.count(ms.ownerBone) && !m.bones[ms.ownerBone].hidden) { victim = ms.ownerBone; break; }
+    if (victim < 0) { std::printf("no joint draws a rigid mesh without owning an envelope mesh; use another model\n"); return 1; }
     BoneTrack bt; bt.bone = victim;
     for (int c = CH_SCAX; c <= CH_SCAZ; ++c) {
         Curve cv; cv.channel = c; cv.kind = CurveKind::SdrHermite;

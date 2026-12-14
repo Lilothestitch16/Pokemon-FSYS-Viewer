@@ -198,4 +198,57 @@ void Document::setBoneRest(int e, int bone, const Vec3& r, const Vec3& s, const 
     markDirty(*this, e);
 }
 
+std::vector<int> Document::matchingSkeletons(int e) const {
+    std::vector<int> v;
+    const Model* a = models[size_t(e)].model.get();
+    if (!a) return v;
+    for (size_t i = 0; i < models.size(); ++i) {
+        const Model* b = models[i].model.get();
+        if (int(i) == e || !b || b->bones.size() != a->bones.size() || models[i].kind != models[size_t(e)].kind) continue;
+        bool same = true;
+        for (size_t k = 0; k < a->bones.size() && same; ++k)
+            same = a->bones[k].name == b->bones[k].name && a->bones[k].parent == b->bones[k].parent;
+        if (same) v.push_back(int(i));
+    }
+    return v;
+}
+
+BoneEditResult Document::editBones(int e, const BoneEdit& edit, bool alsoMatching) {
+    std::vector<int> targets{e};
+    if (alsoMatching) for (int i : matchingSkeletons(e)) targets.push_back(i);
+    std::vector<Bytes> before;
+    for (int t : targets) before.push_back(fsys.entries[size_t(t)].data);
+    auto rollback = [&]() {
+        for (size_t i = 0; i < targets.size(); ++i)
+            if (fsys.entries[size_t(targets[i])].data != before[i]) { fsys.entries[size_t(targets[i])].data = before[i]; reparse(targets[i]); }
+    };
+    BoneEditResult first;
+    for (size_t i = 0; i < targets.size(); ++i) {
+        int t = targets[i];
+        EntryModel& em = models[size_t(t)];
+        if (!em.model) { rollback(); throw FormatError("the entry has no model"); }
+        ModelFormat fmt = em.kind == EntryKind::Sdr ? ModelFormat::Sdr : em.kind == EntryKind::Pkx ? ModelFormat::Pkx : ModelFormat::Dat;
+        BoneEditResult r;
+        try {
+            r = applyBoneEdit(fsys.entries[size_t(t)].data, fmt, game, *em.model, edit);
+        } catch (...) {
+            rollback();
+            throw;
+        }
+        markDirty(*this, t);
+        if (!models[size_t(t)].model) {  // the edited entry must still load
+            std::string err = models[size_t(t)].error;
+            rollback();
+            throw FormatError("the edited model could not be read back (" + err + "); the edit was undone");
+        }
+        if (i == 0) first = r;
+    }
+    if (targets.size() > 1) {
+        std::string list;
+        for (size_t i = 1; i < targets.size(); ++i) list += (i > 1 ? ", " : "") + std::to_string(targets[i]);
+        first.message += " (also in entry " + list + ")";
+    }
+    return first;
+}
+
 }  // namespace fv

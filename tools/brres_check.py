@@ -334,9 +334,22 @@ def parse_mdl0(d, at):
         def canon(t):  # oriented triangle as (position, matrix node), rotation-normalised
             k = [(tuple(round(c, 5) for c in P[v["pos"]]) if v["pos"] < len(P) else v["pos"], v["node"]) for v in t]
             return min(tuple(k[i:] + k[:i]) for i in range(3))
-        tri_set = sorted(canon(t) for t in tris)
+        def area_zero(t):
+            if any(v["pos"] >= len(P) for v in t): return False
+            for i_ in range(3):  # two corners on the same node at the same place never separate
+                u_, w_ = t[i_], t[(i_ + 1) % 3]
+                if u_["node"] == w_["node"] and tuple(P[u_["pos"]]) == tuple(P[w_["pos"]]): return True
+            if not (t[0]["node"] == t[1]["node"] == t[2]["node"]): return False
+            a_, b_, c_ = (P[v["pos"]] for v in t)
+            u = [b_[i] - a_[i] for i in range(3)]; w = [c_[i] - a_[i] for i in range(3)]
+            n = [u[1]*w[2]-u[2]*w[1], u[2]*w[0]-u[0]*w[2], u[0]*w[1]-u[1]*w[0]]
+            sc = max(sum(x*x for x in u), sum(x*x for x in w), 1e-12)
+            return sum(x*x for x in n) ** 0.5 <= 1e-7 * sc
+        # triangles that can cover pixels (zero-area ones on a single node never can)
+        tri_set = sorted(canon(t) for t in tris if not area_zero(t))
+        n_degenerate = sum(1 for t in tris if area_zero(t))
         objs.append(dict(name=on, index=idx, verts=verts, P=P, N=nrm.get(nid, []), node=node, vname=vname[0] if vname else None,
-                         tris=tri_set, prims=psz))
+                         tris=tri_set, degenerate=n_degenerate, prims=psz))
     model["objs"] = objs
     model["arrays"] = dict(vtx=len(vtx), nrm=len(nrm), clr=len(clr), uv=len(uv))
     model["tex_links"] = list(G[9].keys())
@@ -691,7 +704,8 @@ def main():
                 if ref is None: err(f"--same-tris: {o['name']} missing in {args[i + 1]}"); continue
                 if o['tris'] != ref['tris']: err(f"--same-tris: {o['name']} triangles differ ({len(o['tris'])} vs {len(ref['tris'])})")
                 n_t += len(o['tris']); n_b1 += o['prims']; n_b2 += ref['prims']
-            print(f"  same triangles as {args[i + 1].split('/')[-1]}: {n_t} triangles; display lists {n_b1} vs {n_b2} bytes")
+            nd1 = sum(o['degenerate'] for o in model['objs']); nd2 = sum(o['degenerate'] for o in other['objs'])
+            print(f"  same visible triangles as {args[i + 1].split('/')[-1]}: {n_t}; zero-area triangles {nd1} vs {nd2}; display lists {n_b1} vs {n_b2} bytes")
             i += 2
         elif args[i] == "--anim":
             ci, frame, ref = int(args[i + 1]), float(args[i + 2]), args[i + 3]

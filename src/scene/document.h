@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "edit/bone_edit.h"
 #include "formats/fsys.h"
 #include "scene/scene.h"
 
@@ -46,6 +47,13 @@ public:
     bool setKeyValue(int e, const Curve& c, size_t key, float value);
     void replaceEntry(int e, const Bytes& raw);
     void setBoneRest(int e, int bone, const Vec3& r, const Vec3& s, const Vec3& t);
+
+    // ---- skeleton edits (resize the entry; see edit/bone_edit.h). Throws on
+    // error and leaves the entry unchanged.
+    // With alsoMatching the same edit is applied to every other model entry
+    // with an identical skeleton (e.g. the normal and shiny PBR models).
+    BoneEditResult editBones(int e, const BoneEdit& edit, bool alsoMatching = false);
+    std::vector<int> matchingSkeletons(int e) const;
 };
 
 }  // namespace fv

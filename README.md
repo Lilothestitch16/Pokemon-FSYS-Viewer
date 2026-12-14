@@ -22,7 +22,7 @@ Loose `.pkx`, `.dat` and `.sdr` files can also be opened directly.
 **Models**
 - HSD: the JOBJ tree (bones and inverse bind matrices); DOBJ, MOBJ, TOBJ and POBJ; GX display lists (quads, triangles, strips, fans; direct, index8 and index16 attributes; every component type; NBT normals; vertex colours; up to 4 UV sets).
 - HSD skinning: envelope (multi-weight) skinning, single-bind joints, and rigid POBJs.
-- Envelope meshes whose owner joint is not a skeleton root follow sysdolphin's `_HSD_mkEnvelopeModelNodeMtx`: they are first moved by inverse(skeleton root) × owner, evaluated each frame. Lugia's and Groudon's envelope matrices are relative to their skeleton root (Lugia's hip joint with its 1.5× scale), so without this rule their meshes came out about 2× too large and their wings bent wrongly. The T-pose places Colosseum/XD bound joints through the same skeleton frame.
+- Envelope meshes whose owner joint is not a skeleton root follow sysdolphin's `_HSD_mkEnvelopeModelNodeMtx`: they are first moved by inverse(skeleton root) × owner, evaluated each frame as the local chain between them. NW4R has no per-mesh matrix, so the Brawl export bakes it; it warns if an animation moves it (none of the samples do). Lugia's and Groudon's envelope matrices are relative to their skeleton root (Lugia's hip joint with its 1.5× scale), so without this rule their meshes came out about 2× too large and their wings bent wrongly. The T-pose places Colosseum/XD bound joints through the same skeleton frame.
 - HSD morphs: shape sets, played by shape animations, with a manual blend slider.
 - SDR: multiple skeletons, joint / null / mesh nodes, Maya joint-orient and pivot transforms, 1-bone, 2-bone and override weight tables, and mesh parts with their own materials.
 
@@ -84,8 +84,8 @@ GameCube/Wii GPUs have no programmable pixel shaders. A material's "shader" is a
 
 Every model can be shown and exported in its **T-pose**: the bind pose the artists modelled and skinned the meshes in. In the T-pose, Lugia and Ho-Oh spread their wings, Rayquaza lies straight, and the Battle Revolution models stand in their modelling pose. This differs from the rest pose, which is the default pose the game stores for each bone.
 
-- **Editor:** choose `(T-pose)` in the animation list, use `View > T-pose`, or press **P**. The camera reframes to the pose. While the T-pose is shown, glTF, OBJ and Brawl exports from the File menu use it.
-- **CLI:** add `--tpose` to `export`, `render` or `brawl`.
+- **Editor:** models open in their T-pose. Choose an animation or `(rest pose)` in the animation list, press Play, or press **P** to toggle. The camera reframes to the pose. While the T-pose is shown, glTF, OBJ and Brawl exports from the File menu use it.
+- **CLI:** the T-pose is the default for `export`, `render` and `brawl`; add `--rest-pose` to use the game's rest pose instead. An explicit `--anim N --frame F` always shows that frame.
 
 How it is built: bones that have an inverse bind matrix are placed exactly at that matrix's inverse. Every other bone (effect points, controllers, helpers) keeps its rest offset from its parent. Skinned vertices therefore land on their original modelled positions.
 
@@ -117,15 +117,21 @@ The rest pose is off by up to 20 units on the same models. Five bones differ fro
 | **VIS0 v3** | Bone visibility: a visibility bone (the bone an object is drawn with) is switched off on frames where the animation collapses it to zero scale. |
 | **SHP0 v3** | Morph (shape) animation. Each morph target is written as an extra vertex and normal array, converted exactly like the base mesh; the blend value becomes per-target weights. |
 
-CLI options: `--entry N`, `--name NAME` (model name), `--bone-prefix TEXT`, `--material-prefix TEXT`, `--tristrip`, `--tpose`, `--no-anims` (MDL0 + textures only), `--no-chr0`, `--no-srt0`, `--no-pat0`, `--no-clr0`, `--no-vis0`, `--no-shp0`, or `--only chr0,srt0,...`. In the editor, `File > Brawl export contents` has the same switches and the two prefix fields.
+CLI options: `--entry N`, `--name NAME` (model name), `--bone-prefix TEXT`, `--material-prefix TEXT`, `--vertex-prefix TEXT`, `--normal-prefix TEXT`, `--color-prefix TEXT`, `--array-prefix TEXT` (all three), `--tristrip`, `--rest-pose`, `--no-anims` (MDL0 + textures only), `--no-chr0`, `--no-srt0`, `--no-pat0`, `--no-clr0`, `--no-vis0`, `--no-shp0`, or `--only chr0,srt0,...`. In the editor, `File > Brawl export contents` has the same switches and the prefix fields.
 
-**Triangle strips (`--tristrip`, or `Triangle strips (tristripper)` in the editor):** objects are drawn with GX triangle strips instead of plain triangle lists. First, vertices that are identical in every attribute (position, normal, colour, UVs, morph targets, bone) are merged, so strips can run across mesh seams. Then a greedy stripper builds strips inside each matrix group, keeping every triangle's facing (GX strips alternate winding). Leftover single triangles stay in a list. Same triangles and facing as the list export, checked on every object of all 8 models (`brres_check.py --same-tris list.brres`). Vertex indices sent drop by 40–60% (Lugia 2712 → 1110, Dialga 8394 → 4836), display lists by 30–55%, and files by 3–12%.
+**Triangle strips (`--tristrip`, or `Triangle strips (tristripper)` in the editor):** objects are drawn with GX triangle strips instead of plain triangle lists.
+- Vertices that are identical in every attribute are merged first, so strips can run across mesh seams.
+- Triangles that can never cover a pixel are removed: two corners on the same matrix at the same place, or zero area with all three corners on one matrix. No pose can give them area.
+- Strips are built inside each matrix group, keeping every triangle's facing; leftover single triangles stay in a list.
+- The MDL0 header and object counts report what is actually written.
 
-**Name prefixes:** `--bone-prefix` is prepended to every bone name, in the MDL0 and in the CHR0 and VIS0 entries. `--material-prefix` is prepended to every material name and its shader, in the MDL0 and in the SRT0, PAT0 and CLR0 entries. Names are made safe and unique after the prefix is added. Objects, arrays and textures keep their names.
+Strips themselves never change the number of triangles; they send fewer vertex indices for the same triangles. The triangle count drops by the removed degenerate triangles: Lugia 904 → 698 triangles and 2712 → 1058 facepoints; Groudon 981 → 937 and 2943 → 1779; Kyogre 1017 → 868; Rayquaza 1014 → 892; Ho-Oh 891 → 775. The Battle Revolution models have no degenerate triangles (Dialga 2798 triangles, 8394 → 4836 facepoints). `brres_check.py --same-tris list.brres` confirms that each stripped object draws exactly the original's visible triangles with the same facing.
+
+**Name prefixes:** `--bone-prefix` is prepended to every bone name, in the MDL0 and in the CHR0 and VIS0 entries. `--material-prefix` is prepended to every material name and its shader, in the MDL0 and in the SRT0, PAT0 and CLR0 entries. Names are made safe and unique after the prefix is added. Objects, UV sets and textures keep their names. `--vertex-prefix`, `--normal-prefix` and `--color-prefix` are prepended to the MDL0's vertex (position), normal and colour array names, morph-target arrays included. SHP0 entries follow the vertex prefix. `--array-prefix` sets all three at once. In the editor they are the "Vertices / Normals / Colors name prefix" fields under `File > Brawl export contents`.
 
 Which files the samples produce: CHR0 for every animation; SRT0 for every animation with a UV scroll or eye blink (5–11 per model); CLR0 for Dialga (11) and Giratina (13). None of the samples have texture swaps, visibility changes or morph targets, so PAT0, VIS0 and SHP0 were checked with a synthetic test (Kyogre with an added image swap, a bone collapsed to zero scale, and three morph targets).
 
-**`--tpose` (recommended for editing in BrawlCrate):** the MDL0 bones' SRT values are the T-pose, so every bone's SRT, bind matrix and inverse bind matrix agree. Without it, the bones' SRT values hold the rest pose while the bind matrices hold the T-pose. BrawlCrate rebuilds the bind matrices from SRT when a bone is edited, which would then distort the mesh. With `--tpose`, every CHR0 animation keys every bone, so bones that an animation doesn't move still return to their rest pose.
+**T-pose (default; `--rest-pose` turns it off):** the MDL0 bones' SRT values are the T-pose, and every bone's SRT, bind matrix and inverse bind matrix agree. That includes the Colosseum/XD models, whose game bind matrices are relative to the skeleton root. BrawlCrate rebuilds the bind matrices from SRT when a bone is edited, so this is the safe choice for editing. With `--rest-pose`, the bones hold the game's rest pose and the bind matrices the game's bind pose. Every CHR0 animation keys every bone, so bones that an animation doesn't move still return to their rest pose.
 
 **How it was validated.** Neither BrawlBox nor the game could be run here, so `tools/` holds two independent Python checkers written from the format documentation:
 - `brres_check.py` parses the whole BRRES and checks sizes, offsets and string tables. It runs the NW4R patricia-tree lookup on every resource group, decodes every object's display list and matrix loads, and checks bone matrices. It then skins the decoded geometry with the decoded CHR0 keys and compares it to the viewer's own OBJ export. All 8 sample models match at rest and at 6 animation frames each, within 0.07% of the model's size.
@@ -134,6 +140,62 @@ Which files the samples produce: CHR0 for every animation; SRT0 for every animat
 - `tev_sim.py file.brres x --anim vectors.json.anim.json` checks the animation files end to end. It rebuilds NW4R's Maya texture matrix from the decoded SRT0 keys and compares it with the game's animated UV transform: max error 5e-8 on all 8 models. It also applies the decoded CLR0 colours to the decoded TEV registers, runs the shader simulator, and compares with the decompiled program under the animated material state: max 0.3/255. With CLR0 ignored, the same check fails by up to 253/255.
 - The Dialga eye SRT0 reproduces the raw game curve frame for frame (`tx_wink`: V = 0, 0, 0.125, 0.125, 0.25, 0.25, 0.125, 0.125, 0).
 - The synthetic test checks PAT0 keys; VIS0 bits (off for exactly the collapsed frames); and SHP0, by blending the decoded shape arrays with the decoded weights and skinning with CHR0. That matches the viewer to 0.02% of the model's size; without SHP0 it is off by 3%.
+
+## Bone editing (add, duplicate, rename, remove)
+
+Right-click a bone in the scene tree, or use the buttons in the bone inspector (also **Edit → Selected bone**):
+
+| Command | What it does |
+|---|---|
+| **Rename...** | Stores the new name in the file (HSD: the joint's name field; SDR: the node's name string). |
+| **Add child bone...** | A new joint under the clicked bone, with a rest position / rotation / scale relative to it. |
+| **Duplicate...** | A copy of the joint next to the original. It shares the original's animation, so it moves with it. Meshes stay on the original. |
+| **Duplicate with children** | The same, for the joint and every joint below it. |
+| **Remove (parts and children move to the parent)** | Skin weights and mesh parts of the bone go to its parent. Child bones are re-parented and keep their animation: their motion is baked on every frame of every animation (HSD: float FOBJ tracks; PBR: 60 fps sampled tracks, the format the game uses). |
+| **Remove and delete the parts weighted only to it** | Triangles whose three corners are weighted only to the bone are deleted, and so are rigid parts drawn by it. Everything else is handled as above. |
+
+The edits change the entry itself. The viewer, every export (glTF, OBJ, Brawl BRRES) and **Save** (the .fsys) therefore all see the same skeleton. Ctrl+Z undoes an edit. For PBR, where every archive holds a normal and a shiny model with the same skeleton, the edit goes to both by default. Untick **Edit matching models too** to edit only the selected one.
+
+What stays exactly in place:
+- After an **add** or **duplicate**, every existing bone and triangle is unchanged.
+- After a **remove**:
+  - All other bones keep their world transform at rest and on every frame.
+  - Triangles not weighted to the removed bone don't move.
+  - Vertices that were weighted to it now follow the parent. They are exact in the bind (T) pose, where the parent takes over.
+  - Rigid meshes and the removed bone's own envelope meshes are re-expressed for their new owner. That includes sysdolphin's per-owner pre-matrix, and the single-joint envelopes of skeleton-root owners.
+
+Command line (edits run in order; a bone is an index or a name from `fsysview bones <file>`):
+
+```
+fsysview bones pkx_groudon.fsys                                   list the skeleton
+fsysview bones pkx_483.fsys out.fsys --rename neck_a NeckA --add head_a horn_tip --at 0,5,0 --rot 0,0,30
+fsysview bones pkx_lugia.fsys out.fsys --duplicate-tree JOBJ_64 --as wing_copy --remove JOBJ_70 --remove-delete JOBJ_10
+          options: --entry N, --this-entry-only (PBR: do not mirror the edit to the shiny / normal twin)
+```
+
+Edits that are refused, with the reason given:
+- The root bone cannot be removed or duplicated.
+- A **hidden** bone that draws its own meshes cannot be removed with "move to parent", because the meshes would become visible. Use "delete parts" instead.
+- PBR mesh nodes can't be removed or duplicated.
+- A PBR bone can't be removed if no joint above it can take over its skin weights. In the samples that is only `root`, whose parents are null nodes.
+
+Approximations, each reported as a note when it happens:
+- **Non-uniform scale:** when the removed bone scales non-uniformly (Ho-Oh's squash-and-stretch, Groudon's `JOBJ_60`), its children's combined transform has shear. A joint can't store shear, so those frames are approximated.
+- **Removed skeleton roots:** the role passes to the bone's children.
+- **Unnamed joints:** Colosseum/XD joints have no names (listed as `JOBJ_n`, which is their tree index). The first structural edit stores these names in the file, so they don't shift when the tree changes.
+- **Unused PBR ids:** a removed PBR bone leaves its id unused. Other bones keep their ids, which the weight tables and other nodes refer to.
+- **Joint indices:** the PKX header and animation table contain a few small numbers that may be joint indices; they are left unchanged. Adding or removing a joint shifts the tree index of the joints after it.
+
+How it was checked:
+- `tools/bone_edit_test.cpp` applies an edit, saves the .fsys, reads it back from disk and compares the result with the original model (bones matched by name):
+  - world matrices at rest and on 7 frames of every animation;
+  - skinned triangles at rest, in the bind pose and on animation frames;
+  - expected bone and triangle counts.
+- It ran on every bone of all eight samples with remove, remove + delete parts, duplicate, duplicate with children, add and rename: 4,080 edits.
+  - Results: 3,969 passed and none failed. The other 111 were the documented refusals (root bones, hidden mesh joints, PBR mesh nodes and PBR `root`).
+  - Approximated runs: only the non-uniform-scale cases, which are reported as notes.
+- Edited models also pass the BRRES checker (rest and animated CHR0 poses) and the glTF pose check.
+- **Not tested on hardware:** the results have not been run on a console or emulator. New data is appended in the same formats the game files use; the game's own loader may still be stricter about details that can't be checked here.
 
 ## Building
 
@@ -158,18 +220,21 @@ fsysview pkx_lugia.fsys        open the editor with a file (or drag files onto t
 fsysview info <file> [-v]                      summary; -v lists textures, materials, meshes, animations, bones
 fsysview extract <file> <dir>                  write decompressed entries (.pkx / .sdr / .bin)
 fsysview textures <file> <dir>                 every texture as PNG
-fsysview export <file> out.glb [--tpose]       glTF with skeleton, skin, materials, animations
-fsysview export <file> out.obj [--anim N --frame F] [--tpose]
+fsysview export <file> out.glb [--rest-pose]       glTF with skeleton, skin, materials, animations
+fsysview export <file> out.obj [--anim N --frame F] [--rest-pose]
 fsysview replace-texture <file> <entry> <tex#> new.png out.fsys [--keep-palette]
 fsysview replace-entry <file> <entry> raw.bin out.fsys
 fsysview shaders <file> <dir>                 decompiled TEV listing + GLSL per material
 fsysview repack <file> out.fsys                rebuild + verify
-fsysview brawl <file> out.brres [--entry N] [--name NAME] [--no-anims] [--tpose]
+fsysview bones <file> [out.fsys EDITS...]      list the skeleton, or rename / add / duplicate / remove bones
+                                               (--rename B NAME, --add PARENT NAME [--at X,Y,Z --rot X,Y,Z --scale X,Y,Z],
+                                                --duplicate B, --duplicate-tree B [--as NAME], --remove B, --remove-delete B)
+fsysview brawl <file> out.brres [--entry N] [--name NAME] [--no-anims] [--rest-pose]
                                                Brawl BRRES: MDL0 v9 + shaders, TEX0/PLT0, CHR0 v4, SRT0 v4,
                                                PAT0 v3, CLR0 v3, VIS0 v3, SHP0 v3
                                                [--no-chr0 --no-srt0 --no-pat0 --no-clr0 --no-vis0 --no-shp0 | --only LIST]
 fsysview render <file> out.png [--entry N] [--anim N] [--frame F] [--size W H]
-                                [--yaw D] [--pitch D] [--shiny] [--skeleton] [--wire] [--tpose]
+                                [--yaw D] [--pitch D] [--shiny] [--skeleton] [--wire] [--rest-pose]
 ```
 
 ### Editor controls
@@ -182,6 +247,7 @@ fsysview render <file> out.png [--entry N] [--anim N] [--frame F] [--size W H]
 | T L W K G H | textures, lighting, wireframe, skeleton, grid, shiny preview |
 | P | T-pose on/off |
 | Ctrl+O / Ctrl+S / Ctrl+Z / Ctrl+Y | open / save / undo / redo |
+| Right-click a bone | rename, add child, duplicate, remove |
 
 How the editor is laid out:
 - **Scene panel (left):** archive entries (for PBR: normal and shiny), container data, the bone hierarchy, meshes with visibility toggles, materials, textures and animations.
@@ -190,7 +256,7 @@ How the editor is laid out:
 
 ## How editing works
 
-Every editable value remembers its byte offset inside the decompressed entry. An edit patches those bytes and re-parses the model. Structure sizes therefore never change, and the saved archive is always valid game data. This also means:
+Every editable value remembers its byte offset inside the decompressed entry. An edit patches those bytes and re-parses the model, so structure sizes don't change. Bone edits are the exception. They append new structs to the entry and re-link the existing ones. For HSD this means the pointer and relocation tables are regenerated and the PKX container is re-assembled around the new DAT. For PBR, new structs are appended at absolute offsets. Value edits also mean:
 
 - A replacement texture keeps the original's size and format (it is resized and re-encoded to fit).
 - Key edits change values, not the number or timing of keys.
@@ -211,13 +277,14 @@ Every editable value remembers its byte offset inside the decompressed entry. An
 
 ```
 src/util      binary I/O, LZSS, math, PNG I/O
-src/formats   fsys, gxtexture, hsd (Colosseum/XD), pkx, sdr (PBR)
+src/formats   fsys, gxtexture, hsd (Colosseum/XD), pkx, sdr (PBR), datfile (editable HSD .dat)
+src/edit      bone editing: bone_edit (API, PKX splice), bone_edit_hsd, bone_edit_sdr
 src/scene     unified model, pose evaluation, skinning, Document (editing),
               tev.cpp = shader decompiler (TEV programs -> listing / GLSL)
 src/render    OpenGL renderer + GX-style shader
 src/export    glTF / OBJ / PNG exporters, text dumps,
               brres.cpp = Brawl BRRES writer (MDL0 v9, TEX0, PLT0, CHR0, SRT0, PAT0, CLR0, VIS0, SHP0)
-tools         independent BRRES checker and GX TEV simulator (Python)
+tools         independent BRRES checker and GX TEV simulator (Python), bone edit test (C++)
 src/app       CLI, ImGui editor, offscreen renderer
 ```
 
@@ -233,17 +300,3 @@ Format knowledge cross-checked against:
 All three were checked against the actual game files.
 
 Third-party code: Dear ImGui (MIT), GLFW (zlib), glad (MIT/Apache-2.0), stb (public domain / MIT).
-
-## Preview
-
-<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/5f4c0d53-65ed-4703-b266-866f82dbf18a" />
-
-<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/180a313d-aec0-4d48-b0bc-68e826ff6264" />
-
-<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/8a24c2aa-e884-4219-99e5-ac509b5bc23b" />
-
-<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/eaa38fa2-6eb3-4ff2-a41c-8b318a194ef7" />
-
-<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/4ae44bb5-463a-4db0-a4de-faf945a35659" />
-
-<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/b3cdaba1-282d-4004-a1ad-4dd466523883" />

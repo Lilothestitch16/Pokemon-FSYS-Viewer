@@ -164,4 +164,37 @@ inline void decompose(const Mat4& M, Vec3& t, Vec4& q, Vec3& s) {
     if (n > 0) { q.x /= n; q.y /= n; q.z /= n; q.w /= n; }
 }
 
+
+// Splits M into scale, XYZ euler rotation (radians, R = Rz*Ry*Rx) and
+// translation so that M = T * R * S. A mirrored matrix gets a negative X
+// scale; collapsed (zero-scale) axes are rebuilt from the other two.
+inline void decomposeEuler(const Mat4& Min, Vec3& s, Vec3& r, Vec3& t) {
+    t = Min.translation();
+    Vec3 c0{Min.at(0, 0), Min.at(1, 0), Min.at(2, 0)}, c1{Min.at(0, 1), Min.at(1, 1), Min.at(2, 1)},
+        c2{Min.at(0, 2), Min.at(1, 2), Min.at(2, 2)};
+    s = {length(c0), length(c1), length(c2)};
+    if (dot(cross(c0, c1), c2) < 0) s.x = -s.x;
+    if (std::fabs(s.x) < 1e-6f) s.x = 0;
+    Vec3 a0 = s.x != 0 ? c0 * (1 / s.x) : Vec3(), a1 = s.y != 0 ? c1 * (1 / s.y) : Vec3(), a2 = s.z != 0 ? c2 * (1 / s.z) : Vec3();
+    const float tiny = 1e-6f;
+    int zeros = (std::fabs(s.x) < tiny) + (std::fabs(s.y) < tiny) + (std::fabs(s.z) < tiny);
+    if (zeros >= 2) { a0 = {1, 0, 0}; a1 = {0, 1, 0}; a2 = {0, 0, 1}; }
+    else if (std::fabs(s.x) < tiny) a0 = normalize(cross(a1, a2));
+    else if (std::fabs(s.y) < tiny) a1 = normalize(cross(a2, a0));
+    else if (std::fabs(s.z) < tiny) a2 = normalize(cross(a0, a1));
+    float m[3][3];
+    for (int i = 0; i < 3; ++i) { m[i][0] = a0[i]; m[i][1] = a1[i]; m[i][2] = a2[i]; }
+    // R = Rz * Ry * Rx; atan2 throughout stays accurate close to gimbal lock
+    float cy = std::sqrt(m[0][0] * m[0][0] + m[1][0] * m[1][0]);
+    float y = std::atan2(-m[2][0], cy), x, z;
+    if (cy > 1e-6f) {
+        x = std::atan2(m[2][1], m[2][2]);
+        z = std::atan2(m[1][0], m[0][0]);
+    } else {
+        x = std::atan2(-m[1][2], m[1][1]);
+        z = 0;
+    }
+    r = {x, y, z};
+}
+
 }  // namespace fv

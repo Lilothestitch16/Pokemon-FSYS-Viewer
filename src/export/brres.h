@@ -25,8 +25,11 @@ struct BrresOptions {
     bool texturePatterns = true; // PAT0 for image-swap tracks
     std::string bonePrefix;      // prepended to every bone name (MDL0, CHR0, VIS0)
     std::string materialPrefix;  // prepended to every material (and its shader) name (MDL0, SRT0, PAT0, CLR0)
+    std::string vertexPrefix;    // prepended to every MDL0 vertex (position) array name (and SHP0's references)
+    std::string normalPrefix;    // prepended to every MDL0 normal array name
+    std::string colorPrefix;     // prepended to every MDL0 colour array name
     bool triStrip = false;       // build triangle strips (GX 0x98) instead of plain triangle lists
-    bool tPose = false;          // MDL0 rest pose = T-pose (bind pose); bind and SRT then agree
+    bool tPose = true;           // MDL0 rest pose = T-pose (default); false: the game's rest pose          // MDL0 rest pose = T-pose (bind pose); bind and SRT then agree
     std::string tevTestPath;     // debug: write TEV test vectors (JSON) for validation
     bool skipHidden = true;      // drop meshes on hidden joints (HSD helper boxes)
 };
@@ -36,7 +39,9 @@ struct BrresReport {
     int srt0 = 0, clr0 = 0, vis0 = 0, shp0 = 0;
     int duplicateTextures = 0;
     int strips = 0, facepoints = 0;  // primitives written
-    int weldedVertices = 0;          // identical vertices merged (tristrip option)  // images merged because their data was identical
+    int weldedVertices = 0;          // identical vertices merged (tristrip option)
+    int triangles = 0;               // triangles written
+    int degenerateRemoved = 0;       // zero-area triangles dropped (tristrip option)  // images merged because their data was identical
     int maxStages = 0;
     std::vector<std::string> warnings;
 };
