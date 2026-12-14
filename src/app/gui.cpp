@@ -1,6 +1,13 @@
 // Interactive viewer / editor (GLFW + Dear ImGui) and the offscreen renderer.
 #include <glad/gl.h>
 #include <GLFW/glfw3.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define GLFW_EXPOSE_NATIVE_WIN32
+#include <GLFW/glfw3native.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -10,11 +17,16 @@
 #include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <sstream>
 #include <unordered_map>
 
 #include "app.h"
+#include "app/native_dialog.h"
 #include "export/brres.h"
 #include "export/collada.h"
+#include "export/fbx.h"
+#include "export/gltf.h"
+#include "export/smd.h"
 #include "export/mmd.h"
 #include "export/exporters.h"
 #include "formats/gxtexture.h"
@@ -69,21 +81,73 @@ enum class Sel { None, Entry, Container, Bone, Mesh, Material, Texture, Anim };
 const char* kDebugModes[] = {"Shaded", "Normals", "UV0", "Vertex colour", "Bone weights (selected bone)", "First TEV stage only"};
 
 // ------------------------------------------------------------ file dialog
+// The system's file dialog (Windows Explorer dialog, zenity / kdialog on Linux) with
+// file-type filters; the built-in ImGui dialog below is the fallback, or the choice
+// when "Use the system file dialog" is off (View menu).
 struct FileDialog {
     bool open = false;
     bool save = false;
+    bool pendingNative = false;
+    bool useNative = true;
+    void* owner = nullptr;  // HWND on Windows
     std::string title, dir, name, filter, result;
     int purpose = 0;
     void show(const std::string& t, bool isSave, int purp, const std::string& startDir, const std::string& defName,
               const std::string& filt) {
         title = t; save = isSave; purpose = purp; filter = filt; name = defName;
         dir = startDir.empty() ? fs::current_path().string() : startDir;
+        if (useNative) {
+            pendingNative = true;  // shown from draw(), outside the menu that asked for it
+            return;
+        }
         open = true;
         ImGui::OpenPopup("##filedlg");
+    }
+
+    static const char* describe(const std::string& ext) {
+        static const std::pair<const char*, const char*> known[] = {
+            {".fsys", "FSYS archives"}, {".pkx", "PKX models"}, {".dat", "HSD DAT models"}, {".sdr", "SDR models (Battle Revolution)"},
+            {".bin", "Raw entries"}, {".glb", "glTF binary"}, {".gltf", "glTF"}, {".obj", "Wavefront OBJ"}, {".brres", "Brawl BRRES"},
+            {".dae", "COLLADA"}, {".fbx", "FBX"}, {".smd", "Valve SMD"}, {".pmx", "MikuMikuDance PMX"}, {".png", "PNG images"}, {".tga", "TGA images"},
+            {".bmp", "BMP images"}, {".jpg", "JPEG images"}, {".jpeg", "JPEG images"}};
+        for (auto& k : known) if (ext == k.first) return k.second;
+        return nullptr;
+    }
+    std::vector<FileFilter> filters(std::string& defExt) const {
+        std::vector<std::string> exts;
+        std::istringstream ss(filter);
+        for (std::string e; ss >> e;) if (e != "<none>" && !e.empty() && e[0] == '.') exts.push_back(e);
+        std::vector<FileFilter> r;
+        defExt = exts.empty() ? "" : exts[0].substr(1);
+        if (exts.size() > 1 && !save) {
+            FileFilter all{"All Supported Formats", {}};
+            for (auto& e : exts) all.patterns.push_back("*" + e);
+            r.push_back(all);
+        }
+        // one entry per type; extensions with the same description share it (.jpg / .jpeg)
+        for (auto& e : exts) {
+            const char* d = describe(e);
+            std::string n = d ? d : (e.substr(1) + " files");
+            bool merged = false;
+            for (auto& f : r) if (f.name == n) { f.patterns.push_back("*" + e); merged = true; }
+            if (!merged) r.push_back({n, {"*" + e}});
+        }
+        r.push_back({"All Files", {"*.*"}});
+        return r;
     }
     // returns true when a path was chosen
     bool draw() {
         bool chosen = false;
+        if (pendingNative) {
+            pendingNative = false;
+            std::string defExt, out;
+            std::vector<FileFilter> f = filters(defExt);
+            DialogResult r = nativeFileDialog(owner, save ? DialogKind::Save : DialogKind::Open, title, dir, name, f, defExt, out);
+            if (r == DialogResult::Chosen) { result = out; return true; }
+            if (r == DialogResult::Cancelled) return false;
+            open = true;  // no system dialog here: use the built-in one
+            ImGui::OpenPopup("##filedlg");
+        }
         ImGui::SetNextWindowSize(ImVec2(640, 460), ImGuiCond_Appearing);
         if (ImGui::BeginPopupModal("##filedlg", nullptr, ImGuiWindowFlags_NoTitleBar)) {
             ImGui::TextUnformatted(title.c_str());
@@ -140,7 +204,7 @@ struct FileDialog {
     }
 };
 
-enum DialogPurpose { DP_OPEN = 1, DP_SAVEAS, DP_GLTF, DP_OBJ, DP_TEXDIR, DP_IMPORT_TEX, DP_EXPORT_TEX, DP_EXPORT_RAW, DP_IMPORT_RAW, DP_BRRES, DP_DAE, DP_PMX, DP_TPOSE_REF };
+enum DialogPurpose { DP_OPEN = 1, DP_SAVEAS, DP_GLTF, DP_OBJ, DP_TEXDIR, DP_IMPORT_TEX, DP_EXPORT_TEX, DP_EXPORT_RAW, DP_IMPORT_RAW, DP_BRRES, DP_DAE, DP_PMX, DP_TPOSE_REF, DP_FBX, DP_GLTF_TEXT, DP_SMD };
 
 struct App {
     GLFWwindow* win = nullptr;
@@ -154,6 +218,10 @@ struct App {
     bool tposeOn = true;
     bool daeCurrentAnim = false, daeAllAnims = false, pmxEffects = true, pmxHidden = true, pmxFxPerMaterial = false;
     float exportScale = 1.f;
+    int fbxAnims = 0;  // 0 all, 1 current, 2 none
+    bool fbxEmbed = true;
+    bool glbHidden = true, gltfEmbed = false, smdZUp = true;
+    int smdMaxWeights = 4;
     // export file name: PBR entries are called entry_N, their root bone has the Pokemon's name
     std::string exportName() {
         const Model* mm = model();
@@ -526,8 +594,10 @@ struct App {
                 dlg.show("Save archive as", true, DP_SAVEAS, fs::path(doc->path).parent_path().string(), fs::path(doc->path).filename().string(), "");
             ImGui::Separator();
             bool hm = model() != nullptr;
-            if (ImGui::MenuItem("Export glTF (.glb)...", nullptr, false, hm))
-                dlg.show("Export glTF binary", true, DP_GLTF, fs::path(doc->path).parent_path().string(), model()->name + ".glb", ".glb");
+            if (ImGui::MenuItem("Export glTF (.gltf)...", nullptr, false, hm))
+                dlg.show("Export glTF (JSON)", true, DP_GLTF_TEXT, fs::path(doc->path).parent_path().string(), exportName() + ".gltf", ".gltf");
+            if (ImGui::MenuItem("Export GLB (.glb)...", nullptr, false, hm))
+                dlg.show("Export GLB (binary glTF)", true, DP_GLTF, fs::path(doc->path).parent_path().string(), exportName() + ".glb", ".glb");
             if (ImGui::MenuItem("Export OBJ (current pose)...", nullptr, false, hm))
                 dlg.show("Export Wavefront OBJ", true, DP_OBJ, fs::path(doc->path).parent_path().string(), model()->name + ".obj", ".obj");
             if (ImGui::BeginMenu("Brawl export contents")) {
@@ -558,8 +628,19 @@ struct App {
             }
             if (ImGui::MenuItem("Export Brawl BRRES (MDL0 v9 + animations)...", nullptr, false, hm))
                 dlg.show("Export Super Smash Bros. Brawl BRRES", true, DP_BRRES, fs::path(doc->path).parent_path().string(), model()->name + ".brres", ".brres");
-            if (ImGui::BeginMenu("COLLADA / PMX export options")) {
+            if (ImGui::BeginMenu("Export options (GLB, glTF, DAE, FBX, SMD, PMX)")) {
                 ImGui::PushItemFlag(ImGuiItemFlags_AutoClosePopups, false);
+                ImGui::TextDisabled("GLB, glTF, FBX and SMD animations");
+                ImGui::RadioButton("All (one take each)", &fbxAnims, 0);
+                ImGui::RadioButton("Current animation only", &fbxAnims, 1);
+                ImGui::RadioButton("None", &fbxAnims, 2);
+                ImGui::MenuItem("FBX: embed textures", nullptr, &fbxEmbed);
+                ImGui::MenuItem("GLB / glTF / SMD: keep hidden meshes", nullptr, &glbHidden);
+                ImGui::MenuItem("glTF: embed the .bin and textures in the .gltf", nullptr, &gltfEmbed);
+                ImGui::MenuItem("SMD: Z up (Source engine)", nullptr, &smdZUp);
+                ImGui::SetNextItemWidth(120);
+                ImGui::SliderInt("SMD: weights per vertex", &smdMaxWeights, 1, 8);
+                ImGui::Separator();
                 ImGui::MenuItem("DAE: include the current animation", nullptr, &daeCurrentAnim);
                 ImGui::MenuItem("DAE: also one file per animation", nullptr, &daeAllAnims);
                 ImGui::Separator();
@@ -568,12 +649,16 @@ struct App {
                 ImGui::MenuItem("PMX: keep hidden meshes (show morphs)", nullptr, &pmxHidden);
                 ImGui::Separator();
                 ImGui::SetNextItemWidth(120);
-                ImGui::DragFloat("Scale (DAE and PMX)", &exportScale, 0.01f, 0.001f, 1000.f, "%.3f");
+                ImGui::DragFloat("Scale (GLB, glTF, DAE, FBX, SMD, PMX)", &exportScale, 0.01f, 0.001f, 1000.f, "%.3f");
                 ImGui::PopItemFlag();
                 ImGui::EndMenu();
             }
             if (ImGui::MenuItem("Export COLLADA (.dae)...", nullptr, false, hm))
                 dlg.show("Export COLLADA", true, DP_DAE, fs::path(doc->path).parent_path().string(), exportName() + ".dae", ".dae");
+            if (ImGui::MenuItem("Export FBX (.fbx)...", nullptr, false, hm))
+                dlg.show("Export FBX", true, DP_FBX, fs::path(doc->path).parent_path().string(), exportName() + ".fbx", ".fbx");
+            if (ImGui::MenuItem("Export Valve SMD (.smd)...", nullptr, false, hm))
+                dlg.show("Export Valve SMD", true, DP_SMD, fs::path(doc->path).parent_path().string(), exportName() + ".smd", ".smd");
             if (ImGui::MenuItem("Export MikuMikuDance PMX + MME shaders (.pmx)...", nullptr, false, hm))
                 dlg.show("Export MikuMikuDance PMX", true, DP_PMX, fs::path(doc->path).parent_path().string(), exportName() + ".pmx", ".pmx");
             if (ImGui::MenuItem("Export all textures...", nullptr, false, hm))
@@ -605,6 +690,8 @@ struct App {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("View")) {
+            ImGui::MenuItem("Use the system file dialog", nullptr, &dlg.useNative);
+            ImGui::Separator();
             ImGui::MenuItem("Textures", "T", &vs.textures);
             ImGui::MenuItem("Lighting", "L", &vs.lighting);
             ImGui::MenuItem("Vertex colours", nullptr, &vs.vertexColors);
@@ -1204,7 +1291,24 @@ struct App {
             switch (dlg.purpose) {
                 case DP_OPEN: load(p); break;
                 case DP_SAVEAS: saveTo(p); break;
-                case DP_GLTF: exportGltf(*m, p, true, tposeOn); setStatus("Exported " + p); break;
+                case DP_GLTF:
+                case DP_GLTF_TEXT: {
+                    GlbOptions o;
+                    o.tpose = tposeOn;
+                    o.anim = fbxAnims == 0 ? -1 : fbxAnims == 1 ? (anim >= 0 ? anim : -2) : -2;
+                    o.scale = exportScale;
+                    o.hiddenMeshes = glbHidden;
+                    o.embed = gltfEmbed;
+                    std::string out = p;
+                    // the dialog's purpose decides the form when the typed name has another extension
+                    std::string ext = fs::path(out).extension().string();
+                    for (char& ch : ext) ch = char(std::tolower(uint8_t(ch)));
+                    if (dlg.purpose == DP_GLTF_TEXT && ext != ".gltf") out += ".gltf";
+                    if (dlg.purpose == DP_GLTF && ext == ".gltf") out = fs::path(out).replace_extension(".glb").string();
+                    auto files = exportGlb(*m, out, o);
+                    setStatus("Exported " + out + " (" + std::to_string(files.size()) + " files)");
+                    break;
+                }
                 case DP_DAE: {
                     DaeOptions o;
                     o.tpose = tposeOn;
@@ -1213,6 +1317,31 @@ struct App {
                     o.scale = exportScale;
                     auto files = exportDae(*m, p, o);
                     setStatus("Exported " + p + " (" + std::to_string(files.size()) + " files)");
+                    break;
+                }
+                case DP_FBX: {
+                    FbxOptions o;
+                    o.tpose = tposeOn;
+                    o.anim = fbxAnims == 0 ? -1 : fbxAnims == 1 ? (anim >= 0 ? anim : -2) : -2;
+                    o.scale = exportScale;
+                    o.embedTextures = fbxEmbed;
+                    auto files = exportFbx(*m, p, o);
+                    setStatus("Exported " + p + " (" + std::to_string(files.size()) + " files)");
+                    break;
+                }
+                case DP_SMD: {
+                    SmdOptions o;
+                    o.tpose = tposeOn;
+                    o.anim = fbxAnims == 0 ? -1 : fbxAnims == 1 ? (anim >= 0 ? anim : -2) : -2;
+                    o.scale = exportScale;
+                    o.zUp = smdZUp;
+                    o.maxWeights = smdMaxWeights;
+                    o.hiddenMeshes = glbHidden;
+                    std::vector<std::string> notes;
+                    auto files = exportSmd(*m, p, o, &notes);
+                    std::string msg = "Exported " + p + " (" + std::to_string(files.size()) + " files)";
+                    for (size_t k = 1; k < notes.size(); ++k) msg += "; " + notes[k];
+                    setStatus(msg);
                     break;
                 }
                 case DP_PMX: {
@@ -1376,6 +1505,9 @@ int runGui(const std::string& initialFile) {
     app.win = createWindow(1600, 950, true, "fsysview");
     if (!app.win) { std::fprintf(stderr, "could not create an OpenGL 3.3 window\n"); glfwTerminate(); return 1; }
     glfwSwapInterval(1);
+#ifdef _WIN32
+    app.dlg.owner = glfwGetWin32Window(app.win);
+#endif
     glfwSetWindowUserPointer(app.win, &app);
     glfwSetDropCallback(app.win, dropCallback);
     IMGUI_CHECKVERSION();

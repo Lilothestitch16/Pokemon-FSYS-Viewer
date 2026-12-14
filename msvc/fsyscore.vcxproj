@@ -86,6 +86,9 @@
     <ClCompile Include="..\src\export\exporters.cpp" />
     <ClCompile Include="..\src\export\brres.cpp" />
     <ClCompile Include="..\src\export\collada.cpp" />
+    <ClCompile Include="..\src\export\fbx.cpp" />
+    <ClCompile Include="..\src\export\gltf.cpp" />
+    <ClCompile Include="..\src\export\smd.cpp" />
     <ClCompile Include="..\src\export\mmd.cpp" />
     <ClCompile Include="..\src\scene\tpose_ref.cpp" />
     <ClCompile Include="..\src\scene\tpose_refs_data.cpp" />
@@ -96,7 +99,10 @@
     <ClInclude Include="..\src\export\brres.h" />
     <ClInclude Include="..\src\export\collada.h" />
     <ClInclude Include="..\src\export\exporters.h" />
+    <ClInclude Include="..\src\export\fbx.h" />
+    <ClInclude Include="..\src\export\gltf.h" />
     <ClInclude Include="..\src\export\mmd.h" />
+    <ClInclude Include="..\src\export\smd.h" />
     <ClInclude Include="..\src\formats\datfile.h" />
     <ClInclude Include="..\src\formats\fsys.h" />
     <ClInclude Include="..\src\formats\gxtexture.h" />

@@ -57,6 +57,15 @@
     <ClCompile Include="..\src\export\collada.cpp">
       <Filter></Filter>
     </ClCompile>
+    <ClCompile Include="..\src\export\fbx.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\export\gltf.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\export\smd.cpp">
+      <Filter></Filter>
+    </ClCompile>
     <ClCompile Include="..\src\export\mmd.cpp">
       <Filter></Filter>
     </ClCompile>
@@ -81,7 +90,16 @@
     <ClInclude Include="..\src\export\exporters.h">
       <Filter></Filter>
     </ClInclude>
+    <ClInclude Include="..\src\export\fbx.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\export\gltf.h">
+      <Filter></Filter>
+    </ClInclude>
     <ClInclude Include="..\src\export\mmd.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\export\smd.h">
       <Filter></Filter>
     </ClInclude>
     <ClInclude Include="..\src\formats\datfile.h">

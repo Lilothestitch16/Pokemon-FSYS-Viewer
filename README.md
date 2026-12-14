@@ -98,8 +98,10 @@ GameCube/Wii GPUs have no programmable pixel shaders. A material's "shader" is a
 - Textures, and whole entries
 
 **Export**
-- glTF 2.0 binary (`.glb`): skeleton, skin weights, materials, embedded textures and every skeletal animation. All eight sample models pass the Khronos glTF validator with 0 errors and 0 warnings.
+- **glTF 2.0** as `.gltf` (JSON + `.bin` + PNGs, or one file with everything embedded) or **GLB** (binary, see below): skeleton, skinned meshes, morph targets, materials with embedded textures, every animation.
 - Wavefront OBJ + MTL + PNG, either at the rest pose or at any animation frame.
+- **Valve SMD** (see below): reference SMD with skeleton and skinned triangles, one animation SMD per animation.
+- **FBX** (binary 7.4, see below): skeleton, skinned meshes, blend shapes, materials with embedded textures, every animation.
 - **COLLADA** (`.dae`, see below): skeleton, skinned meshes with normals, every UV layer and vertex colours, materials and textures, animations.
 - **MikuMikuDance PMX 2.0** with **MikuMikuEffect** shaders (`.fx`) and an effect map (`.emd`), see below.
 - Headless PNG rendering from the command line.
@@ -178,9 +180,70 @@ Which files the samples produce: CHR0 for every animation; SRT0 for every animat
 - The Dialga eye SRT0 reproduces the raw game curve frame for frame (`tx_wink`: V = 0, 0, 0.125, 0.125, 0.25, 0.25, 0.125, 0.125, 0).
 - The synthetic test checks PAT0 keys; VIS0 bits (off for exactly the collapsed frames); and SHP0, by blending the decoded shape arrays with the decoded weights and skinning with CHR0. That matches the viewer to 0.02% of the model's size; without SHP0 it is off by 3%.
 
+## glTF and GLB export (.gltf / .glb)
+
+- **GLB:** `fsysview glb <file> out.glb [--entry N] [--anim N | --no-anims] [--scale S] [--rest-pose] [--no-hidden]`, or **File > Export GLB**. One self-contained binary file with the textures inside.
+- **glTF:** `fsysview gltf <file> out.gltf [same options] [--embed]`, or **File > Export glTF**. A readable JSON file, `out.gltf`, next to `out.bin` (geometry, skin, animations) and `out_textures/*.png`. With `--embed` (or **glTF: embed the .bin and textures** in the options menu) it is one `.gltf` with the buffer and images as base64 data URIs instead.
+
+`export <file> out.glb` and `export <file> out.gltf` work too. The options (animations, hidden meshes, embedding, scale) are under **File > Export options**. Both forms hold the same scene. Y is up, in game units.
+
+- **Skeleton:** one node per bone, in the T-pose (`--rest-pose`: the game's rest pose).
+- **Meshes:** one mesh and one node per game mesh, with the game's normals, every UV layer (`TEXCOORD_0` to `_3`; GX and glTF share the top-left UV origin), vertex colours (`COLOR_0`) and counter-clockwise triangles.
+- **Rigging:** one skin with every bone. Up to eight weights per vertex (`JOINTS_1` / `WEIGHTS_1` when a vertex has more than four), normalised. Bones bound with scale are handled as in the FBX export.
+- **Morph targets:** each game shape target becomes a morph target with position and normal deltas. Their names are in `extras.targetNames`, which Blender reads.
+- **Materials:** metallic-roughness. The base colour comes from the diffuse colour and alpha plus the base texture, with its UV set, wrap or mirror mode and filter. Roughness comes from the shininess. Alpha mode is BLEND for XLU materials and MASK for cut-out ones. Double-sided materials keep it. Unlit Battle Revolution materials use `KHR_materials_unlit`.
+- **Animations:** one glTF animation per game animation, with a LINEAR key on every frame for each bone's translation, rotation and scale; channels that never change get one key. `--anim N` writes one animation, `--no-anims` none.
+- **Hidden meshes** are kept, flagged with `KHR_node_visibility` and `extras.hidden` (`--no-hidden` leaves them out).
+
+Checked on all fourteen sample models:
+- The Khronos glTF validator reports 0 errors and 0 warnings, for `.glb`, for `.gltf` with side files (also with spaces in the name, which become `%20` in the URIs), and for embedded `.gltf`.
+- Imported into Blender 5.3 with `tools/fbx_check.py` (which reads `.glb` too), every vertex is within 0.0001 units of the OBJ export, in the bind pose and at frame 7 of an animation.
+- On a synthetic shape target (no sample has one), the morph at full weight matches within 0.0001.
+
+## Valve SMD export (.smd)
+
+`fsysview smd <file> out.smd [--entry N] [--anim N | --no-anims] [--scale S] [--rest-pose] [--y-up] [--max-weights N] [--no-hidden]`, or **File > Export Valve SMD**. `export <file> out.smd` works too. The options are under **File > Export options**.
+
+Writes:
+
+```
+out.smd               reference: nodes, the bind skeleton (time 0) and the triangles
+out_<animation>.smd   one per animation: nodes and one skeleton block per frame
+out_textures/         the textures (PNG)
+```
+
+- **Axes:** Z up, as the Source engine and its tools expect (`--y-up` keeps the game's axes).
+- **Skeleton:** the bind skeleton is the T-pose (`--rest-pose`: the rest pose; the triangles are skinned to whichever is chosen). Bone positions and XYZ Euler rotations are in radians.
+- **Triangles:** counter-clockwise, each with its material (the game's material name). Vertices carry the game's normals, UV0 (V flipped to SMD's bottom-left origin) and their weights.
+- **Weights:** up to four per vertex by default, largest first and renormalised. `--max-weights 3` matches studiomdl's limit.
+- **Scale:** SMD bones have no scale. Each frame is written from the bones' world matrices with their scale taken out, so every bone's position and rotation is exact. Only animated scaling of the geometry around a bone is lost. The CLI and status bar say when a model has animated scale, and how much.
+- **Not written:** the game's shape targets (SMD keeps them in separate VTA files, which fsysview does not write; no sample model has any), and UV layers beyond the first, which SMD cannot hold.
+
+Checked with `tools/smd_check.py`. It parses the files, checks node order, frame continuity and weight sums, then skins the triangles itself and compares them with the OBJ export. Results on all fourteen sample models:
+- **Bind pose:** within 0.0001 units.
+- **Frame 7 of an animation without animated scale:** within 0.0005.
+- **Models that animate bone scale:** the difference is the geometry those bones scale. Examples: Darkrai up to 2.6 units, Ho-Oh 1.9, Rayquaza 0.3.
+
+## FBX export (.fbx)
+
+`fsysview fbx <file> out.fbx [--entry N] [--anim N | --no-anims] [--scale S] [--rest-pose] [--no-embed] [--no-hidden]`, or **File > Export FBX**. `export <file> out.fbx` works too. The options are under **File > Export options**.
+
+The file is binary FBX 7.4 (FBX 2014/2015), which Blender, 3ds Max, Maya, MotionBuilder, Unity and Unreal all read. Y is up and 1 game unit = 1 FBX unit (centimetres). Blender therefore imports it at 0.01 scale unless you set **Scale** in its importer, or use `--scale`.
+
+- **Skeleton:** a LimbNode model per bone, in the T-pose (`--rest-pose`: the game's rest pose; the skin is the same either way). Rotations are XYZ Euler, kept continuous from frame to frame.
+- **Meshes:** one model and geometry per mesh, in the T-pose. Each has the game's normals (per polygon vertex), every UV layer (`UVSet0` to `UVSet3`, V flipped to FBX's convention), vertex colours, counter-clockwise triangles, and the material.
+- **Rigging:** a Skin deformer per mesh with a Cluster per influencing bone (indices and normalised weights), plus a BindPose.
+- **Bind scale:** a bone bound with scale (Lugia's root is bound at 1.5, some HSD bones non-uniformly) has its scale moved into its children's local transforms. That keeps the bind matrices scale-free, which Blender requires; the skinned result is unchanged.
+- **Blend shapes:** each game shape target becomes a BlendShape channel with its position and normal offsets.
+- **Materials:** phong (lambert + emission for unlit Battle Revolution materials) with diffuse, ambient, specular, shininess and opacity. The base texture is connected to DiffuseColor, and to TransparentColor for XLU materials. Textures are embedded in the file (`--no-embed` leaves them out) and also written to `out_textures/`.
+- **Animations:** every animation becomes its own take (AnimationStack), with a key on every frame for the T, R and S of each bone; channels that never change get one key. `--anim N` writes one animation, `--no-anims` none.
+- **Hidden meshes** are kept with Visibility 0 (`--no-hidden` leaves them out).
+
+Checked with `tools/fbx_check.py`, which imports the file into Blender 5.3 (the `bpy` module) and compares the deformed vertices with the OBJ export of the same pose. On all fourteen sample models, in the bind pose and at frame 7 of an animation, every vertex is within 0.00011 units. assimp also loads all of them. Blend shapes were checked on a synthetic shape target, because no sample has one: the shape at full weight matches within 0.0001. Materials come through with their embedded textures linked to Base Color.
+
 ## COLLADA export (.dae)
 
-`fsysview dae <file> out.dae [--entry N] [--anim N] [--all-anims] [--scale S] [--rest-pose]`, or **File > Export COLLADA** (options under **File > COLLADA / PMX export options**). `export <file> out.dae` works too.
+`fsysview dae <file> out.dae [--entry N] [--anim N] [--all-anims] [--scale S] [--rest-pose]`, or **File > Export COLLADA** (options under **File > Export options**). `export <file> out.dae` works too.
 
 - COLLADA 1.4.1, Y up, game units.
 - **Skeleton:** one joint node per bone with its name, in the T-pose (or the rest pose with `--rest-pose`; the skin is the same either way).
@@ -215,7 +278,7 @@ out.emd         MikuMikuEffect effect map: assigns the .fx to the model
 - **Display frames:** Root, 表情 (morphs) and Bones. No rigid bodies or joints.
 - The model is named after the Pokémon (the root bone for Battle Revolution models).
 
-**Shaders (.fx).** By default there is one file for the whole model, `fx/<name>_all.fx`, laid out like a stage's `map_all.fx`. Each game material gets its own pixel shader and a technique pair, which MME picks per PMX material through `string Subset`. With `--fx-per-material` (or the option in **File > COLLADA / PMX export options**), each material gets its own file in `out_fx/` and the `.emd` assigns them one by one. Each shader is the material's decompiled TEV program translated to HLSL (vs_3_0 / ps_3_0). The game's stage listing is included as comments.
+**Shaders (.fx).** By default there is one file for the whole model, `fx/<name>_all.fx`, laid out like a stage's `map_all.fx`. Each game material gets its own pixel shader and a technique pair, which MME picks per PMX material through `string Subset`. With `--fx-per-material` (or the option in **File > Export options**), each material gets its own file in `out_fx/` and the `.emd` assigns them one by one. Each shader is the material's decompiled TEV program translated to HLSL (vs_3_0 / ps_3_0). The game's stage listing is included as comments.
 - Its constants and texture matrices are baked in. Every texture layer is loaded with `ResourceName`, so multi-texture materials (emission, specular and environment layers, toon ramps) render as in the viewer.
 - Lighting follows MMD's light (direction and colour). MMD's default light colour gives fsysview's default lighting, and a **Light scale** slider adjusts it.
 - The pixel-engine settings become pass states and an alpha test. Outlines are off, as in the games.
@@ -368,8 +431,15 @@ fsysview pkx_lugia.fsys        open the editor with a file (or drag files onto t
 fsysview info <file> [-v]                      summary; -v lists textures, materials, meshes, animations, bones
 fsysview extract <file> <dir>                  write decompressed entries (.pkx / .sdr / .bin)
 fsysview textures <file> <dir>                 every texture as PNG
-fsysview export <file> out.glb [--rest-pose]       glTF with skeleton, skin, materials, animations
+fsysview glb <file> out.glb [--anim N | --no-anims] [--scale S] [--rest-pose] [--no-hidden]
+                                               GLB: skeleton, skin, morph targets, materials, embedded textures, animations
+fsysview gltf <file> out.gltf [same options] [--embed]
+                                               glTF JSON + .bin + PNGs (--embed: one file with data URIs)
 fsysview export <file> out.obj [--anim N --frame F] [--rest-pose]
+fsysview smd <file> out.smd [--anim N | --no-anims] [--scale S] [--rest-pose] [--y-up] [--max-weights N]
+                                               Valve SMD: reference + one animation SMD per animation, textures
+fsysview fbx <file> out.fbx [--anim N | --no-anims] [--scale S] [--rest-pose] [--no-embed] [--no-hidden]
+                                               binary FBX 7.4: skeleton, skin, blend shapes, materials, embedded textures, takes
 fsysview dae <file> out.dae [--anim N] [--all-anims] [--scale S] [--rest-pose]
                                                COLLADA: skeleton, skinned meshes, normals, UV layers, colours, materials, animations
 fsysview pmx <file> out.pmx [--scale S] [--rest-pose] [--no-fx] [--no-hidden] [--fx-per-material]
@@ -403,6 +473,8 @@ fsysview render <file> out.png [--entry N] [--anim N] [--frame F] [--size W H]
 | P | T-pose on/off |
 | Ctrl+O / Ctrl+S / Ctrl+Z / Ctrl+Y | open / save / undo / redo |
 | Right-click a bone | rename, add child, duplicate, remove |
+
+**File dialogs.** Open, save, export and import use the system's file dialog: the Windows Explorer dialog, or zenity / kdialog on Linux. Each has file-type filters ("All Supported Formats", one entry per format, "All Files"), and opens in the current file's folder with the export name filled in. Without zenity or kdialog, or with **View > Use the system file dialog** off, fsysview uses its built-in dialog.
 
 How the editor is laid out:
 - **Scene panel (left):** archive entries (for PBR: normal and shiny), container data, the bone hierarchy, meshes with visibility toggles, materials, textures and animations.
@@ -438,12 +510,12 @@ src/scene     unified model, pose evaluation, skinning, Document (editing),
               tev.cpp = shader decompiler (TEV programs -> listing / GLSL / MME HLSL),
               tpose_ref = reference T-pose skeletons (tpose_refs_data.cpp: the nine built-in ones)
 src/render    OpenGL renderer + GX-style shader
-src/export    glTF / OBJ / PNG exporters, text dumps,
+src/export    OBJ / PNG exporters, text dumps, gltf.cpp = glTF / GLB writer,
               brres.cpp = Brawl BRRES writer (MDL0 v9, TEX0, PLT0, CHR0, SRT0, PAT0, CLR0, VIS0, SHP0),
-              collada.cpp = COLLADA writer, mmd.cpp = PMX 2.0 + MME .fx / .emd writer
+              collada.cpp = COLLADA writer, fbx.cpp = binary FBX 7.4 writer, smd.cpp = Valve SMD writer, mmd.cpp = PMX 2.0 + MME .fx / .emd writer
 maxscript     fsysview_import.ms: 3ds Max importer (uses fsysview.exe max)
 tools         independent BRRES checker and GX TEV simulator (Python), bone edit test (C++),
-              dae_check / pmx_check / fx_check (exports), make_tpose_refs (built-in T-pose table)
+              dae_check / fbx_check (Blender, FBX and glTF) / smd_check / pmx_check / fx_check (exports), make_tpose_refs (built-in T-pose table)
 src/app       CLI, ImGui editor, offscreen renderer
 ```
 

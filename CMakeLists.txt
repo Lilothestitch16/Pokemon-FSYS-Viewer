@@ -37,6 +37,9 @@ add_library(fsyscore STATIC
   src/export/exporters.cpp
   src/export/brres.cpp
   src/export/collada.cpp
+  src/export/fbx.cpp
+  src/export/gltf.cpp
+  src/export/smd.cpp
   src/export/mmd.cpp
   src/scene/tpose_ref.cpp
   src/scene/tpose_refs_data.cpp
@@ -74,7 +77,7 @@ if(FSYSVIEW_GUI)
   add_library(glad STATIC ${TP}/glad/src/gl.c)
   target_include_directories(glad PUBLIC ${TP}/glad/include)
 
-  list(APPEND APP_SOURCES src/render/renderer.cpp src/app/gui.cpp)
+  list(APPEND APP_SOURCES src/render/renderer.cpp src/app/gui.cpp src/app/native_dialog.cpp)
 endif()
 
 add_executable(fsysview ${APP_SOURCES})
@@ -82,4 +85,7 @@ target_link_libraries(fsysview PRIVATE fsyscore)
 if(FSYSVIEW_GUI)
   target_compile_definitions(fsysview PRIVATE FSYSVIEW_GUI=1)
   target_link_libraries(fsysview PRIVATE imgui glad glfw OpenGL::GL ${CMAKE_DL_LIBS})
+  if(WIN32)
+    target_link_libraries(fsysview PRIVATE ole32 shell32 uuid)  # native file dialog
+  endif()
 endif()

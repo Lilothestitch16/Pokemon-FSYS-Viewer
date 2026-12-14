@@ -11,6 +11,9 @@
 #include "app.h"
 #include "export/brres.h"
 #include "export/collada.h"
+#include "export/fbx.h"
+#include "export/gltf.h"
+#include "export/smd.h"
 #include "export/mmd.h"
 #include "export/exporters.h"
 #include "formats/gxtexture.h"
@@ -31,13 +34,31 @@ static void usage() {
         "  fsysview info <file> [-v]               summary (-v: textures, materials, meshes, anims, bones)\n"
         "  fsysview extract <file> <dir>           write decompressed archive entries\n"
         "  fsysview textures <file> <dir>          export every texture as PNG\n"
-        "  fsysview export <file> <out.glb|.obj|.dae|.pmx> [--entry N] [--anim N --frame F] [--rest-pose]\n"
+        "  fsysview export <file> <out.glb|.gltf|.obj|.dae|.fbx|.smd|.pmx> [--entry N] [--anim N --frame F] [--rest-pose]\n"
         "                                          glTF 2.0 (skeleton, skin, materials, textures, animations), OBJ,\n"
-        "                                          COLLADA or PMX (options as for the dae / pmx commands)\n"
+        "                                          COLLADA, FBX or PMX (options as for the dae / fbx / pmx commands)\n"
         "  fsysview dae <file> <out.dae> [--entry N] [--anim N] [--all-anims] [--scale S] [--rest-pose]\n"
         "                                          COLLADA 1.4.1: skeleton, skinned meshes (normals, every UV\n"
         "                                          layer, vertex colours), materials + textures; --anim adds one\n"
         "                                          animation, --all-anims also writes <out>_<anim>.dae for each\n"
+        "  fsysview glb <file> <out.glb> [--entry N] [--anim N | --no-anims] [--scale S] [--rest-pose]\n"
+        "                  [--no-hidden]\n"
+        "                                          binary glTF 2.0: skeleton, skinned meshes (normals, every UV\n"
+        "                                          layer, vertex colours, up to 8 weights), materials with\n"
+        "                                          embedded textures, morph targets, every animation\n"
+        "  fsysview gltf <file> <out.gltf> [same options as glb] [--embed]\n"
+        "                                          glTF 2.0 as JSON: <out>.gltf + <out>.bin + <out>_textures/*.png,\n"
+        "                                          or one .gltf with everything embedded (--embed)\n"
+        "  fsysview smd <file> <out.smd> [--entry N] [--anim N | --no-anims] [--scale S] [--rest-pose]\n"
+        "                  [--y-up] [--max-weights N] [--no-hidden]\n"
+        "                                          Valve SMD: reference SMD (skeleton + skinned triangles with\n"
+        "                                          normals, UVs, weights) and <out>_<animation>.smd per animation;\n"
+        "                                          Z-up like Source (--y-up keeps the game's axes)\n"
+        "  fsysview fbx <file> <out.fbx> [--entry N] [--anim N | --no-anims] [--scale S] [--rest-pose]\n"
+        "                  [--no-embed] [--no-hidden]\n"
+        "                                          binary FBX 7.4: skeleton, skinned meshes (normals, every UV\n"
+        "                                          layer, vertex colours), materials + textures (embedded and\n"
+        "                                          as PNGs), blend shapes, bind pose, every animation as a take\n"
         "  fsysview pmx <file> <out.pmx> [--entry N] [--scale S] [--rest-pose] [--no-fx] [--no-hidden]\n"
         "                  [--fx-per-material]\n"
         "                                          MikuMikuDance PMX 2.0 (normals, BDEF1/2/4 weights, UV + extra\n"
@@ -132,6 +153,39 @@ int runCli(const std::vector<std::string>& a) {
             auto files = exportDae(m, out, o);
             std::printf("wrote %zu files (COLLADA %s)\n", files.size(), out.c_str());
         };
+        auto runFbx = [&](const Model& m, const std::string& out) {
+            FbxOptions o;
+            o.tpose = tpose;
+            o.anim = has("--no-anims") ? -2 : has("--anim") ? anim : -1;
+            o.scale = optF("--scale", 1.f);
+            o.embedTextures = !has("--no-embed");
+            o.hiddenMeshes = !has("--no-hidden");
+            auto files = exportFbx(m, out, o);
+            std::printf("wrote %zu files (FBX %s)\n", files.size(), out.c_str());
+        };
+        auto runGlb = [&](const Model& m, const std::string& out) {
+            GlbOptions o;
+            o.tpose = tpose;
+            o.anim = has("--no-anims") ? -2 : has("--anim") ? anim : -1;
+            o.scale = optF("--scale", 1.f);
+            o.hiddenMeshes = !has("--no-hidden");
+            o.embed = has("--embed");
+            auto files = exportGlb(m, out, o);
+            std::printf("wrote %zu files (glTF %s)\n", files.size(), out.c_str());
+        };
+        auto runSmd = [&](const Model& m, const std::string& out) {
+            SmdOptions o;
+            o.tpose = tpose;
+            o.anim = has("--no-anims") ? -2 : has("--anim") ? anim : -1;
+            o.scale = optF("--scale", 1.f);
+            o.zUp = !has("--y-up");
+            o.maxWeights = int(optF("--max-weights", 4.f));
+            o.hiddenMeshes = !has("--no-hidden");
+            std::vector<std::string> notes;
+            auto files = exportSmd(m, out, o, &notes);
+            std::printf("wrote %zu files (SMD %s)\n", files.size(), out.c_str());
+            for (auto& n : notes) std::printf("  %s\n", n.c_str());
+        };
         auto runPmx = [&](const Model& m, const std::string& out) {
             MmdOptions o;
             o.tpose = tpose;
@@ -191,18 +245,24 @@ int runCli(const std::vector<std::string>& a) {
             for (char& ch : ext) ch = char(std::tolower(uint8_t(ch)));
             if (ext == ".dae") {
                 runDae(m, out);
+            } else if (ext == ".smd") {
+                runSmd(m, out);
+            } else if (ext == ".gltf") {
+                runGlb(m, out);
+            } else if (ext == ".fbx") {
+                runFbx(m, out);
             } else if (ext == ".pmx") {
                 runPmx(m, out);
             } else if (ext == ".obj") {
                 const Animation* an = anim >= 0 && size_t(anim) < m.anims.size() ? &m.anims[anim] : nullptr;
                 exportObj(m, out, an, frame, tpose && !an);  // an explicit --anim frame wins
             } else {
-                exportGltf(m, out, true, tpose);
+                runGlb(m, out);
             }
             std::printf("exported entry %d (%s) to %s\n", e, m.name.c_str(), out.c_str());
             return 0;
         }
-        if (cmd == "dae" || cmd == "pmx") {
+        if (cmd == "dae" || cmd == "pmx" || cmd == "fbx" || cmd == "glb" || cmd == "gltf" || cmd == "smd") {
             need(3);
             auto d = Document::open(a[1]);
             int e = pickEntry(*d, entry);
@@ -210,6 +270,9 @@ int runCli(const std::vector<std::string>& a) {
             const Model& m = *d->models[size_t(e)].model;
             if (const TPoseRef* r = tPoseRefFor(m)) std::printf("T-pose reference: %s (%s)\n", r->name.c_str(), r->source.c_str());
             if (cmd == "dae") runDae(m, a[2]);
+            else if (cmd == "fbx") runFbx(m, a[2]);
+            else if (cmd == "glb" || cmd == "gltf") runGlb(m, a[2]);
+            else if (cmd == "smd") runSmd(m, a[2]);
             else runPmx(m, a[2]);
             return 0;
         }

@@ -18,7 +18,13 @@
     <ClCompile Include="..\src\app\gui.cpp">
       <Filter></Filter>
     </ClCompile>
+    <ClCompile Include="..\src\app\native_dialog.cpp">
+      <Filter></Filter>
+    </ClCompile>
     <ClInclude Include="..\src\app\app.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\app\native_dialog.h">
       <Filter></Filter>
     </ClInclude>
     <ClInclude Include="..\src\render\renderer.h">
