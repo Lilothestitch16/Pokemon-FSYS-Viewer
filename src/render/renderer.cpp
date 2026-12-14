@@ -89,7 +89,8 @@ PEState peState(const Material* mt) {
     if (!mt) return s;
     if (mt->sdr.valid) {  // PBR: translucent when the material alpha is below 1
         s.blend = mt->xlu;
-        s.depthWrite = !mt->xlu;
+        s.depthWrite = !mt->xlu || (mt->alpha >= 0.999f && mt->alphaCutout);
+        if (mt->xlu) { s.alphaTest = true; s.comp0 = 4; s.comp1 = 4; s.op = 0; }  // GREATER 0
         return s;
     }
     if (mt->hasPE) {

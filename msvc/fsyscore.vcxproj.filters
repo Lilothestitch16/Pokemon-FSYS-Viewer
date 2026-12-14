@@ -1,0 +1,133 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="">
+      <UniqueIdentifier>{D2570400-7A4F-581E-93A0-AD043F8780C6}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="..\src\util\lzss.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\util\image_io.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\formats\fsys.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\formats\gxtexture.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\formats\hsd.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\formats\pkx.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\formats\sdr.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\formats\datfile.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\edit\bone_edit.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\edit\bone_edit_hsd.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\edit\bone_edit_sdr.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\scene\scene.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\scene\document.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\scene\tev.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\export\exporters.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\export\brres.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\export\collada.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\export\mmd.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\scene\tpose_ref.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\scene\tpose_refs_data.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\util\xml.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClInclude Include="..\src\edit\bone_edit.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\export\brres.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\export\collada.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\export\exporters.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\export\mmd.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\formats\datfile.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\formats\fsys.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\formats\gxtexture.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\formats\hsd.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\formats\pkx.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\formats\sdr.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\scene\document.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\scene\scene.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\scene\tev.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\scene\tpose_ref.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\util\binary.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\util\image_io.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\util\lzss.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\util\vmath.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\util\xml.h">
+      <Filter></Filter>
+    </ClInclude>
+  </ItemGroup>
+</Project>

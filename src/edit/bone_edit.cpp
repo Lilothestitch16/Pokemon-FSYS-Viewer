@@ -40,6 +40,24 @@ BoneEditResult applyBoneEdit(Bytes& bytes, ModelFormat fmt, Game game, const Mod
     if (edit.op == BoneEdit::Op::Duplicate && model.bones[size_t(edit.bone)].parent < 0)
         throw FormatError("the root bone cannot be duplicated (a model has a single root); duplicate a bone below it");
 
+    if (edit.op == BoneEdit::Op::Move) {
+        const Model& m = model;
+        if (edit.newParent < 0 || size_t(edit.newParent) >= m.bones.size()) throw FormatError("choose the new parent bone");
+        if (m.bones[size_t(edit.bone)].parent < 0) throw FormatError("the root bone cannot be moved");
+        if (edit.newParent == m.bones[size_t(edit.bone)].parent) throw FormatError(m.bones[size_t(edit.bone)].name + " is already under " + m.bones[size_t(edit.newParent)].name);
+        for (int x = edit.newParent; x >= 0; x = m.bones[size_t(x)].parent)
+            if (x == edit.bone) throw FormatError("a bone cannot be moved under itself or one of its own children");
+    }
+    if (edit.op == BoneEdit::Op::Reorder) {
+        if (edit.delta != -1 && edit.delta != 1) throw FormatError("a bone moves up or down one place at a time");
+        int p = model.bones[size_t(edit.bone)].parent;
+        std::vector<int> sib;
+        if (p >= 0) sib = model.bones[size_t(p)].children;
+        else for (size_t i = 0; i < model.bones.size(); ++i) if (model.bones[i].parent < 0) sib.push_back(int(i));
+        long at = long(std::find(sib.begin(), sib.end(), edit.bone) - sib.begin()) + edit.delta;
+        if (at < 0) throw FormatError(model.bones[size_t(edit.bone)].name + " is already the first of its siblings");
+        if (at >= long(sib.size())) throw FormatError(model.bones[size_t(edit.bone)].name + " is already the last of its siblings");
+    }
     BoneEdit ed = edit;
     if (ed.op == BoneEdit::Op::InsertParent && ed.atBone) {
         Pose rest;
@@ -49,7 +67,8 @@ BoneEditResult applyBoneEdit(Bytes& bytes, ModelFormat fmt, Game game, const Mod
         ed.scale = {1, 1, 1};
     }
     for (auto& b : model.bones)
-        if (b.name == ed.name && ed.op != BoneEdit::Op::Remove && ed.op != BoneEdit::Op::Duplicate)
+        if (b.name == ed.name && ed.op != BoneEdit::Op::Remove && ed.op != BoneEdit::Op::Duplicate && ed.op != BoneEdit::Op::Move &&
+            ed.op != BoneEdit::Op::Reorder)
             throw FormatError("a bone named '" + ed.name + "' already exists");
     BoneEditResult r;
     switch (fmt) {

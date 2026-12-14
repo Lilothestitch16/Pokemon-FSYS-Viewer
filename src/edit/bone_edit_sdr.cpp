@@ -40,6 +40,19 @@ public:
             case BoneEdit::Op::Duplicate: duplicate(e); break;
             case BoneEdit::Op::Remove: remove(e.bone, e.mode); break;
             case BoneEdit::Op::InsertParent: insertParent(e); break;
+            case BoneEdit::Op::Move: move(e.bone, e.newParent); break;
+            case BoneEdit::Op::Reorder: {
+                int p = m.bones[size_t(e.bone)].parent;
+                auto kids = childNodes(p);
+                long i = long(std::find(kids.begin(), kids.end(), node(e.bone)) - kids.begin()), j = i + e.delta;
+                std::swap(kids[size_t(i)], kids[size_t(j)]);
+                linkChildren(p, kids);
+                std::string other;
+                for (size_t k = 0; k < m.bones.size(); ++k) if (node(int(k)) == kids[size_t(i)]) other = m.bones[k].name;
+                res.message = "moved " + m.bones[size_t(e.bone)].name + (e.delta < 0 ? " up, above " : " down, below ") + other;
+                res.newBoneName = m.bones[size_t(e.bone)].name;
+                break;
+            }
         }
         return res;
     }
@@ -139,6 +152,25 @@ private:
         for (int rr = 0; rr < 3; ++rr)
             for (int cc = 0; cc < 4; ++cc) wrf(b, n + 0x44 + uint32_t(rr * 4 + cc) * 4, inv.at(rr, cc));
         return n;
+    }
+
+    void move(int c, int q) {
+        if (!nodeSize.count(type(c))) throw FormatError("mesh nodes cannot be moved");
+        if (!nodeSize.count(type(q))) throw FormatError("bones cannot be moved under a mesh node");
+        int p = m.bones[size_t(c)].parent;
+        Pose rest;
+        restPose(m, rest);
+        leftFn = [p, q](const Pose& ps) { return ps.world[size_t(q)].inverse() * ps.world[size_t(p)]; };
+        reparentChild(-1, c, rest);
+        leftFn = nullptr;
+        auto oldKids = childNodes(p);
+        oldKids.erase(std::find(oldKids.begin(), oldKids.end(), node(c)));
+        linkChildren(p, oldKids);
+        auto newKids = childNodes(q);
+        newKids.push_back(node(c));
+        linkChildren(q, newKids);
+        res.message = "moved " + m.bones[size_t(c)].name + " from " + m.bones[size_t(p)].name + " to " + m.bones[size_t(q)].name;
+        res.newBoneName = m.bones[size_t(c)].name;
     }
 
     void insertParent(const BoneEdit& e) {
@@ -261,7 +293,8 @@ private:
     }
 
     Mat4 fixedLeft;  // bone < 0: insert parent (new local = fixedLeft * local)
-    Mat4 leftOf(const Pose& p, int bone) const { return bone >= 0 ? p.local[size_t(bone)] : fixedLeft; }
+    std::function<Mat4(const Pose&)> leftFn;  // move: per-pose left matrix (bake every action)
+    Mat4 leftOf(const Pose& p, int bone) const { return leftFn ? leftFn(p) : bone >= 0 ? p.local[size_t(bone)] : fixedLeft; }
 
     void reparentChild(int bone, int c, const Pose& rest) {
         Vec3 s0, r0, t0;
@@ -287,6 +320,7 @@ private:
         std::map<int, uint32_t> actions;  // every clip that moves the bone or the child is baked
         for (auto& [a, at] : byB) actions[a] = at;
         for (auto& [a, at] : byC) if (!actions.count(a)) actions[a] = at;
+        if (leftFn) for (size_t a = 0; a < m.anims.size(); ++a) if (!actions.count(int(a))) actions[int(a)] = 0;
         for (auto& [a, src] : actions) {
             if (size_t(a) >= m.anims.size()) continue;
             const Animation& A = m.anims[size_t(a)];
@@ -309,7 +343,7 @@ private:
                 prev = r;
                 for (int k = 0; k < 3; ++k) { ch[k].push_back(t[k]); ch[3 + k].push_back(r[k]); ch[6 + k].push_back(s[k]); }
             }
-            if (shear > 1e-4f) res.warnings.push_back(m.bones[size_t(c)].name + ": the removed bone scales non-uniformly in animation " + std::to_string(a) + "; the child's motion there is approximated");
+            if (shear > 1e-4f) res.warnings.push_back(m.bones[size_t(c)].name + ": non-uniform scale in the parent change in animation " + std::to_string(a) + " cannot be stored in a joint; the bone's motion there is approximated");
             const float restv[9] = {t0.x, t0.y, t0.z, r0.x, r0.y, r0.z, s0.x, s0.y, s0.z};
             std::vector<std::array<uint8_t, 4>> recs;  // comp, axis, exponent + keyframe offset below
             std::vector<uint32_t> kfs;
@@ -342,7 +376,8 @@ private:
                 wr32(b, f + 8, kfs[i]);
             }
             for (size_t i = 0; i < keepRecs.size(); ++i) std::memmove(&b[list + uint32_t(recs.size() + i) * 0x10], &b[keepRecs[i]], 0x10);
-            uint32_t ent = allocCopy(src, 0x10);
+            uint32_t ent = src ? allocCopy(src, 0x10) : alloc(0x10);
+            if (!src) wrf(b, ent + 8, A.frameCount / 60.f);
             wr16(b, ent, uint16_t(a));
             wr16(b, ent + 2, uint16_t(n));
             wr32(b, ent + 4, list);

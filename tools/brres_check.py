@@ -117,6 +117,15 @@ def parse_mdl0(d, at):
     node_bone = [s32(d, nt + 4 + 4 * i) for i in range(num_nodes)]
     G = [group(d, at + s) if s else {} for s in secs]
     model = dict(name=name, nodes=node_bone, size=size)
+    # materials: flag 0x80000000 = XLU (translucent draw pass); with it the pixel
+    # mode should blend (BP 0x41 bit 0)
+    xlu = []
+    for mname, mo in G[6].items():
+        if u32(d, mo + 0x10) & 0x80000000:
+            xlu.append(mname)
+    model["xlu"] = sorted(xlu)
+    if xlu:
+        print(f"  XLU materials: {', '.join(sorted(xlu))}")
 
     # bones
     bones = {}

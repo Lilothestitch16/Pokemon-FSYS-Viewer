@@ -130,6 +130,20 @@ int main(int argc, char** argv) {
         be.op = BoneEdit::Op::InsertParent; be.name = "inserted_parent"; be.atBone = op == "insertat";
         if (op == "insertx") { be.trans = {0.5f, -1, 2}; be.rot = {0.4f, 0.2f, -0.3f}; be.scale = {1.2f, 1.2f, 1.2f}; }
     }
+    else if (op == "up" || op == "down") { be.op = BoneEdit::Op::Reorder; be.delta = op == "up" ? -1 : 1; }
+    else if (op == "move") {
+        be.op = BoneEdit::Op::Move;
+        if (args.size() > 2) be.newParent = findBone(orig, args[2]);
+        else {  // farthest suitable bone: not below the bone, not its parent, a joint / null node
+            std::vector<char> sub(orig.bones.size(), 0);
+            std::function<void(int)> mk = [&](int x) { sub[size_t(x)] = 1; for (int c : orig.bones[size_t(x)].children) mk(c); };
+            mk(bone);
+            for (int i = int(orig.bones.size()) - 1; i >= 0 && be.newParent < 0; --i)
+                if (!sub[size_t(i)] && i != orig.bones[size_t(bone)].parent && orig.bones[size_t(i)].kind != BoneKind::SdrMesh && orig.bones[size_t(i)].kind != BoneKind::SdrOther)
+                    be.newParent = i;
+        }
+        if (be.newParent < 0) { std::fprintf(stderr, "no target\n"); return 1; }
+    }
     else if (op == "remove" || op == "removedel") { be.op = BoneEdit::Op::Remove; be.mode = op == "remove" ? RemoveMode::MoveToParent : RemoveMode::DeleteParts; }
     else { std::fprintf(stderr, "unknown op\n"); return 1; }
 
@@ -201,6 +215,20 @@ int main(int argc, char** argv) {
         int nb = findBone(ed, be.name), pb = findBone(ed, bname);
         Mat4 want = p.world[size_t(pb)] * Mat4::translate(be.trans) * Mat4::rotateXYZ(be.rot) * Mat4::scale(be.scale);
         check(nb >= 0 && ed.bones[size_t(nb)].parent == pb && matDiff(p.world[size_t(nb)], want) < 1e-4f, "new bone sits under " + bname + " with the given transform");
+    }
+    if (op == "up" || op == "down") {
+        int cb = findBone(ed, bname);
+        int p = cb >= 0 ? ed.bones[size_t(cb)].parent : -1;
+        const auto& os = orig.bones[size_t(bone)].parent >= 0 ? orig.bones[size_t(orig.bones[size_t(bone)].parent)].children : std::vector<int>();
+        size_t oi = size_t(std::find(os.begin(), os.end(), bone) - os.begin());
+        std::vector<int> es;
+        if (p >= 0) es = ed.bones[size_t(p)].children;
+        size_t ei = size_t(std::find(es.begin(), es.end(), cb) - es.begin());
+        check(p < 0 || int(ei) == int(oi) + be.delta, bname + " moved " + op + " one place among its siblings");
+    }
+    if (op == "move") {
+        int cb = findBone(ed, bname), nb = findBone(ed, orig.bones[size_t(be.newParent)].name);
+        check(cb >= 0 && ed.bones[size_t(cb)].parent == nb, bname + " now sits under " + orig.bones[size_t(be.newParent)].name);
     }
     if (op.rfind("insert", 0) == 0) {
         int nb = findBone(ed, be.name), cb = findBone(ed, bname);

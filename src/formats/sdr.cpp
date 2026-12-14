@@ -123,6 +123,9 @@ struct SdrLoader {
             addF(M.fields, "Specular", FieldType::RGBA8, mt + 0x78, "PBR material colour (layout inferred)");
             addF(M.fields, "Shininess", FieldType::F32, mt + 0x7C);
             addF(M.fields, "Unknown 0x68 (f32)", FieldType::F32, mt + 0x68);
+            addF(M.fields, "Alpha", FieldType::U8, mt + 0x67,
+                 "material alpha (0-255): the alpha byte of both colours; below 255 the material is drawn translucent (XLU)");
+            M.fields.back().mirrors.push_back(mt + 0x63);
         }
         for (int i = 0; i < 4; ++i) {
             size_t tp = ptr(mt + 0x18 + i * 4);
@@ -170,9 +173,21 @@ struct SdrLoader {
             // material ambient colour alone (white, alpha 0xE5) and their diffuse is black.
             M.lighting = (S.flags & 1) != 0;
             M.alpha = M.lighting ? M.diffuse.w : M.ambient.w;
-            M.xlu = M.alpha < 0.999f;
+            // XLU: material alpha below 1, or a base texture with transparent texels
+            if (!M.layers.empty() && M.layers[0].image >= 0) {
+                const auto& px = m.images[size_t(M.layers[0].image)].rgba;
+                bool mid = false, zero = false;
+                for (size_t i = 3; i < px.size(); i += 4) {
+                    if (px[i] == 0) zero = true;
+                    else if (px[i] < 255) mid = true;
+                }
+                M.alphaFromTexture = zero || mid;
+                M.alphaCutout = zero && !mid;
+            }
+            M.xlu = M.alpha < 0.999f || M.alphaFromTexture;
             addF(M.fields, "Shading flags", FieldType::Hex16, mt + 0x5C,
                  "bit0 lit (off: unlit, ambient colour only), bit1 emission layer, bit2 specular env map (others unknown)");
+            M.fields.back().mergeMask = 0x7;  // copies of a material differ only in the unknown bits
             addF(M.fields, "Texture count", FieldType::U8, mt + 0x5A, "", true);
             addF(M.fields, "Emission slots", FieldType::Hex32, mt + 0x6C, "bytes: mask slot, mask slot, map slot, map slot (FF = none)");
             addF(M.fields, "Emission colour", FieldType::RGBA8, mt + 0x70);

@@ -78,6 +78,31 @@ struct Program {
     std::string glsl() const;  // fragment shader source
 };
 
+// MikuMikuEffect (.fx, HLSL / Direct3D 9 effect) version of a program, for the
+// PMX export. Constants and texture matrices are baked; lighting follows the
+// MMD light (its colour scales fsysview's default light).
+struct MmeOptions {
+    std::string title;                  // header comment
+    std::vector<std::string> texPath;   // per material layer: texture path relative to the .fx ("" = none)
+    bool alphaTest = false;
+    int comp0 = 7, comp1 = 7, op = 0;   // GX alpha compare
+    float ref0 = 0, ref1 = 0;           // 0..1
+    float baseAlpha = 1;                // PMX diffuse alpha the material was written with
+    std::string passStates;             // render states for the pass (blend, z)
+    bool keepMarkers = false;           // keep the //@@ section markers (for mmeCombined)
+};
+std::string mmeEffect(const Program& p, const Model& m, const Material& mat, const MmeOptions& o);
+
+// One .fx for a whole model (like an MME "*_all.fx"): every material's shader,
+// renamed, with techniques picked by `string Subset` (PMX material numbers).
+struct MmePart {
+    std::string name;        // game material
+    std::string effect;      // mmeEffect(..., keepMarkers = true)
+    std::string subsets;     // "0,3"
+    std::string passStates;
+};
+std::string mmeCombined(const std::string& title, const std::vector<MmePart>& parts);
+
 Program buildHsd(const Model& m, const Material& mat);
 Program buildSdr(const Model& m, const Material& mat);
 Program buildDefault();

@@ -111,7 +111,14 @@ void Document::writeField(int e, const Field& f, double v) {
     Bytes& d = fsys.entries[e].data;
     std::vector<size_t> at{f.offset};
     at.insert(at.end(), f.mirrors.begin(), f.mirrors.end());
-    for (size_t o : at) switch (f.type) {
+    double primary = v;
+    for (size_t o : at) {
+        v = primary;
+        if (f.mergeMask && o != f.offset) {  // a merged copy keeps its own bits outside the mask
+            uint32_t old = f.type == FieldType::U8 ? rd8(d, o) : (f.type == FieldType::U16 || f.type == FieldType::Hex16) ? rd16(d, o) : rd32(d, o);
+            v = double((old & ~f.mergeMask) | (uint32_t(primary) & f.mergeMask));
+        }
+        switch (f.type) {
         case FieldType::U8: wr8(d, o, uint8_t(std::clamp(v, 0.0, 255.0))); break;
         case FieldType::S8: wr8(d, o, uint8_t(int8_t(std::clamp(v, -128.0, 127.0)))); break;
         case FieldType::U16: case FieldType::Hex16: wr16(d, o, uint16_t(std::clamp(v, 0.0, 65535.0))); break;
@@ -119,6 +126,7 @@ void Document::writeField(int e, const Field& f, double v) {
         case FieldType::U32: case FieldType::Hex32: wr32(d, o, uint32_t(std::clamp(v, 0.0, 4294967295.0))); break;
         case FieldType::F32: case FieldType::Angle: wrf(d, o, float(v)); break;
         default: return;
+        }
     }
     markDirty(*this, e);
 }

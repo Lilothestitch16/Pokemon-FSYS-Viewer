@@ -186,6 +186,7 @@ struct Loader {
         Material mt;
         mt.srcOffset = mobj;
         mt.name = "MOBJ_" + std::to_string(m.materials.size()) + " (joint " + std::to_string(bone) + ")";
+        mt.generatedName = true;
         mt.renderFlags = rd32(b, mobj + 4);
         uint32_t rf = mt.renderFlags;
         mt.useConstant = rf & 1;

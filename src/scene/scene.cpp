@@ -1,4 +1,5 @@
 #include "scene.h"
+#include "scene/tpose_ref.h"
 
 #include <cfloat>
 #include <map>
@@ -168,6 +169,7 @@ void tPose(const Model& m, Pose& p) {
     // frame (e.g. Lugia's hip joint with its 1.5x scale), not to the world: that
     // frame is the rest-pose skin matrix of the first bound joint, and every bound
     // joint is placed through it. PBR inverse binds are world-space.
+    const TPoseRef* ref = tPoseRefFor(m);
     Mat4 frame;
     for (size_t i = 0; i < n; ++i)
         if (m.bones[i].hasInvBind && m.bones[i].kind == BoneKind::HsdJoint) { frame = p.world[i] * m.bones[i].invBind; break; }
@@ -180,7 +182,14 @@ void tPose(const Model& m, Pose& p) {
             if (b.kind == BoneKind::HsdJoint) w = frame * w;
             bound = std::isfinite(w.m[0]) && std::isfinite(w.m[12]) && std::isfinite(w.m[15]);
         }
-        if (!bound) w = b.parent >= 0 ? p.world[b.parent] * p.local[i] : p.local[i];
+        if (!bound) {
+            // no inverse bind: the reference skeleton's offset from the parent, else the rest offset
+            const Mat4* rw = ref ? ref->find(b.name) : nullptr;
+            const Mat4* rp = ref && b.parent >= 0 ? ref->find(m.bones[size_t(b.parent)].name) : nullptr;
+            if (rw && b.parent < 0) w = *rw;
+            else if (rw && rp) w = p.world[b.parent] * (rp->inverse() * *rw);
+            else w = b.parent >= 0 ? p.world[b.parent] * p.local[i] : p.local[i];
+        }
         for (int r = 0; r < 3; ++r) w.at(3, r) = 0;  // exact affine bottom row
         w.at(3, 3) = 1;
         p.world[i] = w;
@@ -368,7 +377,11 @@ std::string fieldKey(const Fields& fs, const Bytes& b) {
         k += f.label;
         k.push_back('=');
         size_t n = fieldSize(f.type);
-        if (f.offset + n <= b.size()) k.append(reinterpret_cast<const char*>(&b[f.offset]), n);
+        if (f.mergeMask && f.offset + n <= b.size()) {
+            uint32_t v = n == 1 ? rd8(b, f.offset) : n == 2 ? rd16(b, f.offset) : rd32(b, f.offset);
+            v &= f.mergeMask;
+            k.append(reinterpret_cast<const char*>(&v), 4);
+        } else if (f.offset + n <= b.size()) k.append(reinterpret_cast<const char*>(&b[f.offset]), n);
         k.push_back(';');
     }
     return k;
@@ -441,11 +454,11 @@ int Model::mergeDuplicates(const Bytes& b) {
     int mergedMats = 0;
     for (size_t i = 0; i < materials.size(); ++i) {
         Material& mt = materials[i];
-        std::string k = mt.name + "|" + fieldKey(mt.fields, b);
+        std::string k = (mt.generatedName ? std::string("#") : mt.name) + "|" + fieldKey(mt.fields, b);
         addRaw(k, mt.ambient); addRaw(k, mt.diffuse); addRaw(k, mt.specular); addRaw(k, mt.alpha); addRaw(k, mt.shininess);
         addRaw(k, mt.renderFlags); addRaw(k, mt.hasPE); addRaw(k, mt.blendMode); addRaw(k, mt.srcFactor); addRaw(k, mt.dstFactor);
         addRaw(k, mt.depthFunc); addRaw(k, mt.peFlags); addRaw(k, mt.xlu); addRaw(k, mt.lighting);
-        addRaw(k, mt.sdr.valid); addRaw(k, mt.sdr.flags); addRaw(k, mt.sdr.emisMask); addRaw(k, mt.sdr.emisMap);
+        addRaw(k, mt.sdr.valid); addRaw(k, uint16_t(mt.sdr.flags & 7)); addRaw(k, mt.sdr.emisMask); addRaw(k, mt.sdr.emisMap);
         addRaw(k, mt.sdr.specMask); addRaw(k, mt.sdr.specMap); addRaw(k, mt.sdr.emisColor); addRaw(k, mt.sdr.unk68);
         for (auto& L : mt.layers) {
             addRaw(k, L.image); addRaw(k, L.colorOp); addRaw(k, L.alphaOp); addRaw(k, L.coordType); addRaw(k, L.flags);

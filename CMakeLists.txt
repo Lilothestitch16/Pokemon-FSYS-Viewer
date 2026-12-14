@@ -36,6 +36,11 @@ add_library(fsyscore STATIC
   src/scene/tev.cpp
   src/export/exporters.cpp
   src/export/brres.cpp
+  src/export/collada.cpp
+  src/export/mmd.cpp
+  src/scene/tpose_ref.cpp
+  src/scene/tpose_refs_data.cpp
+  src/util/xml.cpp
 )
 target_include_directories(fsyscore PUBLIC src ${TP}/stb)
 
@@ -45,7 +50,14 @@ set(APP_SOURCES src/app/main.cpp src/app/cli.cpp)
 if(FSYSVIEW_GUI)
   find_package(OpenGL REQUIRED)
   find_package(glfw3 3.3 QUIET)
-  if(NOT glfw3_FOUND)
+  if(NOT glfw3_FOUND AND WIN32 AND EXISTS ${TP}/glfw/src/win32_init.c)
+    # bundled GLFW 3.4 (Windows backend), also used by fsysview.sln
+    file(GLOB GLFW_SRC ${TP}/glfw/src/*.c)
+    add_library(glfw STATIC ${GLFW_SRC})
+    target_include_directories(glfw PUBLIC ${TP}/glfw/include)
+    target_compile_definitions(glfw PRIVATE _GLFW_WIN32 UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(glfw PUBLIC gdi32 user32 shell32)
+  elseif(NOT glfw3_FOUND)
     include(FetchContent)
     set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
     set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)

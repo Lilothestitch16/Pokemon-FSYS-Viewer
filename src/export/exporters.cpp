@@ -2,11 +2,13 @@
 
 #include <cctype>
 #include <cfloat>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <sstream>
 
+#include "formats/fsys.h"
 #include "formats/gxtexture.h"
 #include "util/binary.h"
 #include "util/image_io.h"
@@ -362,6 +364,183 @@ void exportGltf(const Model& m, const std::string& glbPath, bool withAnimations,
     fs::path gp(glbPath);
     if (gp.has_parent_path()) fs::create_directories(gp.parent_path());
     writeFile(glbPath, out);
+}
+
+// ------------------------------------------------------------------ 3ds Max
+// .fvm layout (little-endian; strings are UTF-8, zero-terminated; matrices
+// are 3ds Max matrix3 rows: X axis, Y axis, Z axis, translation = 12 floats)
+//   "FVM1" u32 version=2
+//   str model name, str game
+//   u32 images    { str name, str png file (same folder), u8 hasAlpha }
+//   u32 materials { str name, f32 diffuse[4], f32 ambient[3], f32 specular[3], f32 alpha,
+//                   u8 xlu, u8 cutout, u8 unlit, i32 image, u8 wrapS, u8 wrapT }
+//   u32 bones     { str name, i32 parent, f32 bind[12], f32 rest[12] }
+//   u32 meshes    { str name, i32 material, i32 owner bone, u8 hidden,
+//                   u32 nGeo { f32 pos[3], u8 n { u16 bone, f32 weight } }
+//                   u32 nUv  { f32 u, v }            (v already flipped for Max)
+//                   u8 hasColor, u32 nColor { f32 rgba[4] }
+//                   u32 nNormal { f32 xyz[3] }   (game normals in the bind pose, indexed like the UVs)
+//                   u32 nTri { u32 geo[3], u32 uv[3] }   (colour faces = uv faces) }
+//   u32 anims     { str name, f32 fps, u32 frames { bone world matrix[12] for every bone } }
+namespace {
+struct Out {
+    std::vector<uint8_t> b;
+    void u8(uint8_t v) { b.push_back(v); }
+    void u16(uint16_t v) { u8(uint8_t(v)); u8(uint8_t(v >> 8)); }
+    void u32(uint32_t v) { for (int i = 0; i < 4; ++i) u8(uint8_t(v >> (8 * i))); }
+    void i32(int32_t v) { u32(uint32_t(v)); }
+    void f(float v) { uint32_t x; std::memcpy(&x, &v, 4); u32(x); }
+    void str(const std::string& s) { b.insert(b.end(), s.begin(), s.end()); u8(0); }
+};
+// Y-up -> Z-up: (x, y, z) -> (x, -z, y)
+Mat4 zUp(const Mat4& m) {
+    Mat4 c;
+    c.at(1, 1) = 0; c.at(1, 2) = -1;
+    c.at(2, 1) = 1; c.at(2, 2) = 0;
+    return c * m;
+}
+void maxMatrix(Out& o, const Mat4& m) {
+    Mat4 z = zUp(m);
+    for (int col = 0; col < 4; ++col)
+        for (int row = 0; row < 3; ++row) o.f(z.at(row, col));
+}
+}  // namespace
+
+std::string exportMax(const Model& m, const std::string& dir, const std::string& base) {
+    fs::create_directories(dir);
+    Pose rest, bind;
+    restPose(m, rest);
+    tPose(m, bind);
+    Out o;
+    o.b.insert(o.b.end(), {'F', 'V', 'M', '1'});
+    o.u32(2);
+    o.str(m.name);
+    o.str(gameName(m.game));
+    // images
+    o.u32(uint32_t(m.images.size()));
+    for (size_t i = 0; i < m.images.size(); ++i) {
+        const Image& im = m.images[i];
+        std::string file = safeName(base + "_" + std::to_string(i) + "_" + im.name) + ".png";
+        auto png = encodePng(im.rgba, im.width, im.height);
+        std::ofstream(fs::path(dir) / file, std::ios::binary).write(reinterpret_cast<const char*>(png.data()), std::streamsize(png.size()));
+        bool alpha = false;
+        for (size_t k = 3; k < im.rgba.size() && !alpha; k += 4) alpha = im.rgba[k] < 255;
+        o.str(im.name);
+        o.str(file);
+        o.u8(alpha);
+    }
+    // materials
+    o.u32(uint32_t(m.materials.size()));
+    for (const Material& mt : m.materials) {
+        o.str(mt.name);
+        for (float v : {mt.diffuse.x, mt.diffuse.y, mt.diffuse.z, mt.diffuse.w}) o.f(v);
+        for (float v : {mt.ambient.x, mt.ambient.y, mt.ambient.z}) o.f(v);
+        for (float v : {mt.specular.x, mt.specular.y, mt.specular.z}) o.f(v);
+        o.f(std::clamp(mt.alpha, 0.f, 1.f));
+        bool cutout = mt.sdr.valid ? mt.alphaCutout : (mt.hasPE && mt.alphaComp0 != 7);
+        o.u8(mt.xlu);
+        o.u8(cutout);
+        o.u8(mt.sdr.valid ? !mt.lighting : 0);
+        const TexLayer* base0 = nullptr;
+        for (const TexLayer& l : mt.layers)
+            if (l.image >= 0 && l.coordType == COORD_UV && l.colorOp != COP_NONE) { base0 = &l; break; }
+        o.i32(base0 ? base0->image : -1);
+        o.u8(uint8_t(base0 ? base0->wrapS : 1));
+        o.u8(uint8_t(base0 ? base0->wrapT : 1));
+    }
+    // bones (names made unique: 3ds Max skinning finds bones by name)
+    std::map<std::string, int> used;
+    o.u32(uint32_t(m.bones.size()));
+    for (size_t i = 0; i < m.bones.size(); ++i) {
+        std::string n = m.bones[i].name.empty() ? "bone_" + std::to_string(i) : m.bones[i].name;
+        if (used[n]++) n += "_" + std::to_string(i);
+        o.str(n);
+        o.i32(m.bones[i].parent);
+        maxMatrix(o, bind.world[i]);
+        maxMatrix(o, rest.world[i]);
+    }
+    // meshes: geometric vertices welded by position + weights, so smoothing
+    // runs across UV seams; texture vertices keep the original split
+    o.u32(uint32_t(m.meshes.size()));
+    std::vector<Vec3> pos, nrm;
+    Mat4 C = zUp(Mat4());
+    for (size_t mi = 0; mi < m.meshes.size(); ++mi) {
+        const Mesh& me = m.meshes[mi];
+        skinMesh(m, me, bind, pos, nrm);
+        o.str(me.name.empty() ? "mesh_" + std::to_string(mi) : me.name);
+        o.i32(me.material);
+        o.i32(me.ownerBone);
+        bool hidden = me.ownerBone >= 0 && m.bones[size_t(me.ownerBone)].hidden;
+        o.u8(hidden);
+        std::map<std::string, uint32_t> weld;
+        std::vector<uint32_t> geoOf(me.verts.size());
+        std::vector<size_t> geoSrc;
+        for (size_t v = 0; v < me.verts.size(); ++v) {
+            const Vertex& vx = me.verts[v];
+            std::string k(reinterpret_cast<const char*>(&pos[v]), sizeof(Vec3));
+            int n = vx.nInf ? vx.nInf : 1;
+            for (int j = 0; j < n; ++j) {
+                int bn = vx.nInf ? vx.bone[j] : std::max(0, me.ownerBone);
+                float w = vx.nInf ? vx.weight[j] : 1.f;
+                k.append(reinterpret_cast<const char*>(&bn), 4);
+                k.append(reinterpret_cast<const char*>(&w), 4);
+            }
+            auto it = weld.find(k);
+            if (it == weld.end()) {
+                it = weld.emplace(k, uint32_t(geoSrc.size())).first;
+                geoSrc.push_back(v);
+            }
+            geoOf[v] = it->second;
+        }
+        o.u32(uint32_t(geoSrc.size()));
+        for (size_t v : geoSrc) {
+            const Vertex& vx = me.verts[v];
+            Vec3 p = C.point(pos[v]);
+            o.f(p.x); o.f(p.y); o.f(p.z);
+            float sum = 0;
+            for (int j = 0; j < vx.nInf; ++j) sum += vx.weight[j];
+            if (!vx.nInf || sum <= 0) {
+                o.u8(1); o.u16(uint16_t(std::max(0, me.ownerBone))); o.f(1.f);
+            } else {
+                o.u8(uint8_t(vx.nInf));
+                for (int j = 0; j < vx.nInf; ++j) { o.u16(uint16_t(vx.bone[j])); o.f(vx.weight[j] / sum); }
+            }
+        }
+        o.u32(uint32_t(me.verts.size()));
+        for (const Vertex& vx : me.verts) { o.f(vx.uv[0].x); o.f(1.f - vx.uv[0].y); }
+        o.u8(me.hasColor);
+        o.u32(me.hasColor ? uint32_t(me.verts.size()) : 0);
+        if (me.hasColor)
+            for (const Vertex& vx : me.verts) for (float c : {vx.color.x, vx.color.y, vx.color.z, vx.color.w}) o.f(c);
+        o.u32(uint32_t(me.verts.size()));
+        for (size_t v = 0; v < me.verts.size(); ++v) {
+            Vec3 n = normalize(C.dir(nrm[v]));
+            o.f(n.x); o.f(n.y); o.f(n.z);
+        }
+        size_t nt = me.indices.size() / 3;
+        o.u32(uint32_t(nt));
+        for (size_t t = 0; t < nt; ++t) {
+            uint32_t a = me.indices[t * 3], b = me.indices[t * 3 + 2], c = me.indices[t * 3 + 1];  // CCW
+            o.u32(geoOf[a]); o.u32(geoOf[b]); o.u32(geoOf[c]);
+            o.u32(a); o.u32(b); o.u32(c);
+        }
+    }
+    // animations: every bone's world matrix on every frame
+    o.u32(uint32_t(m.anims.size()));
+    Pose p;
+    for (const Animation& a : m.anims) {
+        o.str(a.name);
+        o.f(a.fps);
+        int frames = std::max(1, int(std::ceil(a.frameCount - 1e-3f))) + 1;
+        o.u32(uint32_t(frames));
+        for (int f = 0; f < frames; ++f) {
+            evaluatePose(m, &a, float(f), p);
+            for (size_t b = 0; b < m.bones.size(); ++b) maxMatrix(o, p.world[b]);
+        }
+    }
+    std::string path = (fs::path(dir) / (safeName(base) + ".fvm")).string();
+    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(o.b.data()), std::streamsize(o.b.size()));
+    return path;
 }
 
 std::string describeModel(const Model& m, bool verbose) {

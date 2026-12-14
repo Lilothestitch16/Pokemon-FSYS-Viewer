@@ -2,6 +2,7 @@
 // headless rendering.
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <functional>
@@ -9,10 +10,13 @@
 
 #include "app.h"
 #include "export/brres.h"
+#include "export/collada.h"
+#include "export/mmd.h"
 #include "export/exporters.h"
 #include "formats/gxtexture.h"
 #include "scene/document.h"
 #include "scene/tev.h"
+#include "scene/tpose_ref.h"
 #include "util/image_io.h"
 
 namespace fs = std::filesystem;
@@ -27,8 +31,26 @@ static void usage() {
         "  fsysview info <file> [-v]               summary (-v: textures, materials, meshes, anims, bones)\n"
         "  fsysview extract <file> <dir>           write decompressed archive entries\n"
         "  fsysview textures <file> <dir>          export every texture as PNG\n"
-        "  fsysview export <file> <out.glb|.obj> [--entry N] [--anim N --frame F] [--rest-pose]\n"
-        "                                          glTF 2.0 (skeleton, skin, materials, textures, animations) or OBJ\n"
+        "  fsysview export <file> <out.glb|.obj|.dae|.pmx> [--entry N] [--anim N --frame F] [--rest-pose]\n"
+        "                                          glTF 2.0 (skeleton, skin, materials, textures, animations), OBJ,\n"
+        "                                          COLLADA or PMX (options as for the dae / pmx commands)\n"
+        "  fsysview dae <file> <out.dae> [--entry N] [--anim N] [--all-anims] [--scale S] [--rest-pose]\n"
+        "                                          COLLADA 1.4.1: skeleton, skinned meshes (normals, every UV\n"
+        "                                          layer, vertex colours), materials + textures; --anim adds one\n"
+        "                                          animation, --all-anims also writes <out>_<anim>.dae for each\n"
+        "  fsysview pmx <file> <out.pmx> [--entry N] [--scale S] [--rest-pose] [--no-fx] [--no-hidden]\n"
+        "                  [--fx-per-material]\n"
+        "                                          MikuMikuDance PMX 2.0 (normals, BDEF1/2/4 weights, UV + extra\n"
+        "                                          UV layers, vertex colours, materials, textures, bones, morphs)\n"
+        "                                          plus a MikuMikuEffect shader fx/<out>_all.fx from the decompiled\n"
+        "                                          TEV programs (--fx-per-material: <out>_fx/<material>.fx) and\n"
+        "                                          the effect map <out>.emd\n"
+        "  fsysview tpose-check <file> <reference.dae> [--entry N]\n"
+        "                                          compare the model's T-pose skeleton with a COLLADA skeleton\n"
+        "  T-pose options (every command): --tpose-ref <file.dae> use that skeleton for bones without an\n"
+        "                                          inverse bind (controllers); --no-tpose-refs disables the\n"
+        "                                          built-in references (Dialga, Palkia, Giratina, Cresselia,\n"
+        "                                          Uxie, Mesprit, Azelf, Darkrai, Arceus)\n"
         "  fsysview brawl <file> <out.brres> [--entry N] [--name NAME] [--rest-pose] [--no-anims]\n"
         "                  [--bone-prefix TEXT] [--material-prefix TEXT] [--tristrip]\n"
         "                  [--vertex-prefix TEXT] [--normal-prefix TEXT] [--color-prefix TEXT] [--array-prefix TEXT (all three)]\n"
@@ -44,6 +66,7 @@ static void usage() {
         "  fsysview shaders <file> <dir>           decompile every material's shader: TEV stage listing\n"
         "                                          (.tev.txt) and the generated GLSL (.frag.glsl)\n"
         "  fsysview repack <file> <out>            rebuild/recompress the archive (round-trip test)\n"
+        "  fsysview max <file> <dir> [--entry N]   3ds Max interchange files (.fvm + PNG) for fsysview_import.ms\n"
         "  fsysview bones <file> [--entry N]       list the bones (index, name, kind) as a tree\n"
         "  fsysview bones <file> <out> [--entry N] EDIT...\n"
         "                                          edit the skeleton and save (edits run in order; BONE is\n"
@@ -54,6 +77,9 @@ static void usage() {
         "                                          new bone between BONE and its parent (transform relative to\n"
         "                                          the old parent; --at-bone: at BONE's position); BONE keeps\n"
         "                                          its world transform and animation\n"
+        "      --move-up BONE | --move-down BONE   swap BONE with its previous / next sibling\n"
+        "      --move BONE NEWPARENT               move BONE (and everything below it) under NEWPARENT;\n"
+        "                                          it keeps its world transform and animation\n"
         "      --duplicate BONE [--as NAME]        copy the joint (keeps its animation)\n"
         "      --duplicate-tree BONE [--as NAME]   copy the joint and all joints below it\n"
         "      --remove BONE                       its mesh parts and child bones move to the parent\n"
@@ -89,7 +115,33 @@ int runCli(const std::vector<std::string>& a) {
             if (a[i] == "--entry") entry = std::stoi(a[i + 1]);
             if (a[i] == "--anim") anim = std::stoi(a[i + 1]);
             if (a[i] == "--frame") frame = std::stof(a[i + 1]);
+            if (a[i] == "--tpose-ref") setTPoseReference(std::make_shared<TPoseRef>(loadTPoseRefDae(a[i + 1])));
         }
+        for (auto& s_ : a) if (s_ == "--no-tpose-refs") setBuiltinTPoseRefs(false);
+        auto optF = [&](const char* k, float def) {
+            for (size_t i = 1; i + 1 < a.size(); ++i) if (a[i] == k) return std::stof(a[i + 1]);
+            return def;
+        };
+        auto has = [&](const char* k) { return std::find(a.begin(), a.end(), k) != a.end(); };
+        auto runDae = [&](const Model& m, const std::string& out) {
+            DaeOptions o;
+            o.tpose = tpose;
+            o.anim = anim;
+            o.allAnims = has("--all-anims");
+            o.scale = optF("--scale", 1.f);
+            auto files = exportDae(m, out, o);
+            std::printf("wrote %zu files (COLLADA %s)\n", files.size(), out.c_str());
+        };
+        auto runPmx = [&](const Model& m, const std::string& out) {
+            MmdOptions o;
+            o.tpose = tpose;
+            o.scale = optF("--scale", 1.f);
+            o.effects = !has("--no-fx");
+            o.hiddenMeshes = !has("--no-hidden");
+            o.fxPerMaterial = has("--fx-per-material");
+            auto files = exportPmx(m, out, o);
+            std::printf("wrote %zu files (PMX %s)\n", files.size(), out.c_str());
+        };
         if (cmd == "info") {
             need(2);
             auto d = Document::open(a[1]);
@@ -136,13 +188,77 @@ int runCli(const std::vector<std::string>& a) {
             Model& m = *d->models[e].model;
             std::string out = a[2];
             std::string ext = fs::path(out).extension().string();
-            if (ext == ".obj") {
+            for (char& ch : ext) ch = char(std::tolower(uint8_t(ch)));
+            if (ext == ".dae") {
+                runDae(m, out);
+            } else if (ext == ".pmx") {
+                runPmx(m, out);
+            } else if (ext == ".obj") {
                 const Animation* an = anim >= 0 && size_t(anim) < m.anims.size() ? &m.anims[anim] : nullptr;
                 exportObj(m, out, an, frame, tpose && !an);  // an explicit --anim frame wins
             } else {
                 exportGltf(m, out, true, tpose);
             }
             std::printf("exported entry %d (%s) to %s\n", e, m.name.c_str(), out.c_str());
+            return 0;
+        }
+        if (cmd == "dae" || cmd == "pmx") {
+            need(3);
+            auto d = Document::open(a[1]);
+            int e = pickEntry(*d, entry);
+            if (e < 0 || !d->models[size_t(e)].model) throw FormatError("no model entry");
+            const Model& m = *d->models[size_t(e)].model;
+            if (const TPoseRef* r = tPoseRefFor(m)) std::printf("T-pose reference: %s (%s)\n", r->name.c_str(), r->source.c_str());
+            if (cmd == "dae") runDae(m, a[2]);
+            else runPmx(m, a[2]);
+            return 0;
+        }
+        if (cmd == "tpose-check") {
+            need(3);
+            auto d = Document::open(a[1]);
+            int e = pickEntry(*d, entry);
+            if (e < 0 || !d->models[size_t(e)].model) throw FormatError("no model entry");
+            const Model& m = *d->models[size_t(e)].model;
+            TPoseRef ref = loadTPoseRefDae(a[2]);
+            const TPoseRef* used = tPoseRefFor(m);
+            std::printf("model %s: %zu bones; reference %s: %zu joints, %.0f%% of the bones found\n", m.name.c_str(), m.bones.size(),
+                        a[2].c_str(), ref.joints.size(), 100.0 * tPoseRefMatch(m, ref));
+            std::printf("T-pose reference in use: %s\n", used ? (used->name + " (" + used->source + ")").c_str() : "none (rest offsets)");
+            Pose p;
+            tPose(m, p);
+            float worstB = 0, worstU = 0;
+            int nB = 0, nU = 0, missing = 0;
+            for (size_t b = 0; b < m.bones.size(); ++b) {
+                const Mat4* r = ref.find(m.bones[b].name);
+                if (!r) { ++missing; continue; }
+                float dmax = 0;
+                for (int i = 0; i < 16; ++i) dmax = std::max(dmax, std::fabs(p.world[b].m[i] - r->m[i]));
+                bool bound = m.bones[b].hasInvBind;
+                (bound ? worstB : worstU) = std::max(bound ? worstB : worstU, dmax);
+                (bound ? nB : nU)++;
+                if (dmax > 0.01f || has("-v"))
+                    std::printf("  %-28s %-8s max |difference| %.4f\n", m.bones[b].name.c_str(), bound ? "bound" : "unbound", dmax);
+            }
+            std::printf("bound bones   : %d, worst %.5f\nunbound bones : %d, worst %.5f\nnot in the reference: %d\n", nB, worstB, nU,
+                        worstU, missing);
+            return 0;
+        }
+        if (cmd == "max") {  // interchange files for fsysview_import.ms (3ds Max)
+            need(3);
+            auto d = Document::open(a[1]);
+            std::string base = fs::path(a[1]).stem().string();
+            int n = 0;
+            for (size_t i = 0; i < d->models.size(); ++i) {
+                if (!d->models[i].model || (entry >= 0 && int(i) != entry)) continue;
+                const Model& m = *d->models[i].model;
+                std::string label = m.name;
+                if (d->game == Game::PBR && d->fsys.entries.size() == 2) label += i == 0 ? " (normal)" : " (shiny)";
+                std::string path = exportMax(m, a[2], base + "_e" + std::to_string(i));
+                std::printf("FVM\t%zu\t%s\t%s\t%zu bones, %zu meshes, %zu animations\n", i, path.c_str(), label.c_str(),
+                            m.bones.size(), m.meshes.size(), m.anims.size());
+                ++n;
+            }
+            if (!n) throw FormatError("no model entry");
             return 0;
         }
         if (cmd == "brawl") {
@@ -284,7 +400,11 @@ int runCli(const std::vector<std::string>& a) {
                 if (o == "--this-entry-only") continue;
                 BoneEdit be;
                 auto arg = [&]() -> const std::string& { if (i + 1 >= a.size()) throw FormatError(o + " needs an argument"); return a[++i]; };
-                if (o == "--insert-parent") {
+                if (o == "--move-up" || o == "--move-down") {
+                    be.op = BoneEdit::Op::Reorder; be.bone = boneArg(arg()); be.delta = o == "--move-up" ? -1 : 1;
+                } else if (o == "--move") {
+                    be.op = BoneEdit::Op::Move; be.bone = boneArg(arg()); be.newParent = boneArg(arg());
+                } else if (o == "--insert-parent") {
                     be.op = BoneEdit::Op::InsertParent; be.bone = boneArg(arg()); be.name = arg();
                     while (i + 1 < a.size()) {
                         const std::string& n = a[i + 1];

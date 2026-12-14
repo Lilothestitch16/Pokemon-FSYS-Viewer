@@ -1,0 +1,119 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>17.0</VCProjectVersion>
+    <ProjectGuid>{395746B5-9A70-5049-8E45-861B8EAB0F80}</ProjectGuid>
+    <RootNamespace>fsyscore</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>StaticLibrary</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>MultiByte</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <ConfigurationType>StaticLibrary</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>MultiByte</CharacterSet>
+    <WholeProgramOptimization>true</WholeProgramOptimization>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <PropertyGroup>
+    <OutDir>$(SolutionDir)bin\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(SolutionDir)obj\$(Platform)\$(Configuration)\$(ProjectName)\</IntDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <ClCompile>
+      <WarningLevel>Level3</WarningLevel>
+      <SDLCheck>false</SDLCheck>
+      <PreprocessorDefinitions>WIN32;_WINDOWS;_CRT_SECURE_NO_WARNINGS;NOMINMAX;_LIB;_DEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <AdditionalIncludeDirectories>$(SolutionDir)src;$(SolutionDir)third_party\stb;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalOptions>/utf-8 /bigobj /Zc:__cplusplus %(AdditionalOptions)</AdditionalOptions>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <Optimization>Disabled</Optimization>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <ClCompile>
+      <WarningLevel>Level3</WarningLevel>
+      <SDLCheck>false</SDLCheck>
+      <PreprocessorDefinitions>WIN32;_WINDOWS;_CRT_SECURE_NO_WARNINGS;NOMINMAX;_LIB;NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <AdditionalIncludeDirectories>$(SolutionDir)src;$(SolutionDir)third_party\stb;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalOptions>/utf-8 /bigobj /Zc:__cplusplus %(AdditionalOptions)</AdditionalOptions>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <Optimization>MaxSpeed</Optimization>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="..\src\util\lzss.cpp" />
+    <ClCompile Include="..\src\util\image_io.cpp" />
+    <ClCompile Include="..\src\formats\fsys.cpp" />
+    <ClCompile Include="..\src\formats\gxtexture.cpp" />
+    <ClCompile Include="..\src\formats\hsd.cpp" />
+    <ClCompile Include="..\src\formats\pkx.cpp" />
+    <ClCompile Include="..\src\formats\sdr.cpp" />
+    <ClCompile Include="..\src\formats\datfile.cpp" />
+    <ClCompile Include="..\src\edit\bone_edit.cpp" />
+    <ClCompile Include="..\src\edit\bone_edit_hsd.cpp" />
+    <ClCompile Include="..\src\edit\bone_edit_sdr.cpp" />
+    <ClCompile Include="..\src\scene\scene.cpp" />
+    <ClCompile Include="..\src\scene\document.cpp" />
+    <ClCompile Include="..\src\scene\tev.cpp" />
+    <ClCompile Include="..\src\export\exporters.cpp" />
+    <ClCompile Include="..\src\export\brres.cpp" />
+    <ClCompile Include="..\src\export\collada.cpp" />
+    <ClCompile Include="..\src\export\mmd.cpp" />
+    <ClCompile Include="..\src\scene\tpose_ref.cpp" />
+    <ClCompile Include="..\src\scene\tpose_refs_data.cpp" />
+    <ClCompile Include="..\src\util\xml.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="..\src\edit\bone_edit.h" />
+    <ClInclude Include="..\src\export\brres.h" />
+    <ClInclude Include="..\src\export\collada.h" />
+    <ClInclude Include="..\src\export\exporters.h" />
+    <ClInclude Include="..\src\export\mmd.h" />
+    <ClInclude Include="..\src\formats\datfile.h" />
+    <ClInclude Include="..\src\formats\fsys.h" />
+    <ClInclude Include="..\src\formats\gxtexture.h" />
+    <ClInclude Include="..\src\formats\hsd.h" />
+    <ClInclude Include="..\src\formats\pkx.h" />
+    <ClInclude Include="..\src\formats\sdr.h" />
+    <ClInclude Include="..\src\scene\document.h" />
+    <ClInclude Include="..\src\scene\scene.h" />
+    <ClInclude Include="..\src\scene\tev.h" />
+    <ClInclude Include="..\src\scene\tpose_ref.h" />
+    <ClInclude Include="..\src\util\binary.h" />
+    <ClInclude Include="..\src\util\image_io.h" />
+    <ClInclude Include="..\src\util\lzss.h" />
+    <ClInclude Include="..\src\util\vmath.h" />
+    <ClInclude Include="..\src\util\xml.h" />
+  </ItemGroup>
+  <ItemGroup>
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

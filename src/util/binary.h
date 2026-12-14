@@ -1,10 +1,12 @@
 // Big-endian binary helpers shared by every format module.
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <string>
 #include <vector>
 #include <stdexcept>
+#include <utility>
 
 namespace fv {
 

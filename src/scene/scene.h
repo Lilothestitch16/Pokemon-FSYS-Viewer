@@ -24,6 +24,8 @@ struct Field {
     std::string tip;
     bool readOnly = false;
     bool noMerge = false;         // unknown meaning, differs between otherwise identical copies
+    uint32_t mergeMask = 0;       // non-zero: only these bits are compared when merging, and only
+                                  // these bits are copied to the mirrors (the others keep their value)
     std::vector<size_t> mirrors;  // merged duplicates: the same value at these offsets too
 };
 using Fields = std::vector<Field>;
@@ -101,6 +103,10 @@ struct Material {
     uint32_t renderFlags = 0;
     bool lighting = true, useDiffuse = true, useSpecular = false, useConstant = false;
     bool useVertexColor = false, xlu = false, zUpdate = true;
+    // PBR translucency: why the material is drawn in the XLU pass
+    bool generatedName = false;     // listed name made up by the loader (not compared when merging)
+    bool alphaFromTexture = false;  // the base texture has transparent texels
+    bool alphaCutout = false;       // ...only fully transparent / opaque ones (alpha test, depth write kept)
     bool hasPE = false;
     int blendMode = 0, srcFactor = 4, dstFactor = 5, depthFunc = 3;
     int alphaComp0 = 7, alphaRef0 = 0, alphaOp = 0, alphaComp1 = 7, alphaRef1 = 0;

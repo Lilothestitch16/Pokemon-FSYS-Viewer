@@ -14,6 +14,8 @@
 
 #include "app.h"
 #include "export/brres.h"
+#include "export/collada.h"
+#include "export/mmd.h"
 #include "export/exporters.h"
 #include "formats/gxtexture.h"
 #include "imgui.h"
@@ -21,6 +23,7 @@
 #include "imgui_impl_opengl3.h"
 #include "render/renderer.h"
 #include "scene/document.h"
+#include "scene/tpose_ref.h"
 #include "util/image_io.h"
 
 namespace fs = std::filesystem;
@@ -137,7 +140,7 @@ struct FileDialog {
     }
 };
 
-enum DialogPurpose { DP_OPEN = 1, DP_SAVEAS, DP_GLTF, DP_OBJ, DP_TEXDIR, DP_IMPORT_TEX, DP_EXPORT_TEX, DP_EXPORT_RAW, DP_IMPORT_RAW, DP_BRRES };
+enum DialogPurpose { DP_OPEN = 1, DP_SAVEAS, DP_GLTF, DP_OBJ, DP_TEXDIR, DP_IMPORT_TEX, DP_EXPORT_TEX, DP_EXPORT_RAW, DP_IMPORT_RAW, DP_BRRES, DP_DAE, DP_PMX, DP_TPOSE_REF };
 
 struct App {
     GLFWwindow* win = nullptr;
@@ -148,7 +151,16 @@ struct App {
     Camera cam;
     Pose pose;
     int anim = -1;
-    bool tposeOn = true;   // show the bind (T) pose (default when the model has one)
+    bool tposeOn = true;
+    bool daeCurrentAnim = false, daeAllAnims = false, pmxEffects = true, pmxHidden = true, pmxFxPerMaterial = false;
+    float exportScale = 1.f;
+    // export file name: PBR entries are called entry_N, their root bone has the Pokemon's name
+    std::string exportName() {
+        const Model* mm = model();
+        if (!mm) return "model";
+        if (mm->name.rfind("entry_", 0) == 0 && !mm->bones.empty() && !mm->bones[0].name.empty()) return mm->bones[0].name;
+        return mm->name;
+    }   // show the bind (T) pose (default when the model has one)
     BrresOptions brawlOpt;  // which Brawl animation files to write
     char bonePrefixBuf[64] = "", matPrefixBuf[64] = "", vtxPrefixBuf[64] = "", nrmPrefixBuf[64] = "", clrPrefixBuf[64] = "";
     float frame = 0;
@@ -161,9 +173,10 @@ struct App {
     std::vector<Snap> undo, redo;
     std::string status;
     // skeleton editing
-    struct BoneDialog { bool open = false; bool atBone = false; BoneEdit::Op op = BoneEdit::Op::Rename; int bone = -1; char name[64] = ""; float t[3] = {0, 0, 0}, r[3] = {0, 0, 0}, s[3] = {1, 1, 1}; } boneDlg;
+    struct BoneDialog { bool open = false; bool atBone = false; int newParent = -1; char filter[64] = ""; BoneEdit::Op op = BoneEdit::Op::Rename; int bone = -1; char name[64] = ""; float t[3] = {0, 0, 0}, r[3] = {0, 0, 0}, s[3] = {1, 1, 1}; } boneDlg;
     std::vector<std::string> lastBoneNotes;
     bool boneEditAllMatching = true;  // also edit models with the same skeleton (normal + shiny)
+    float alphaDrag = -1;             // material alpha slider value while it is being dragged
     std::string lastBoneEdit;
     FileDialog dlg;
     std::string pendingDrop;
@@ -301,6 +314,25 @@ struct App {
         boneDlg.atBone = op == BoneEdit::Op::InsertParent;
         std::snprintf(boneDlg.name, sizeof boneDlg.name, "%s", n.c_str());
     }
+    // position among the bone's siblings: -1 first, 1 last, 0 between, 2 only child
+    int siblingPlace(int b) {
+        const Model* m = model();
+        int p = m->bones[size_t(b)].parent;
+        std::vector<int> sib;
+        if (p >= 0) sib = m->bones[size_t(p)].children;
+        else for (size_t i = 0; i < m->bones.size(); ++i) if (m->bones[i].parent < 0) sib.push_back(int(i));
+        if (sib.size() < 2) return 2;
+        if (sib.front() == b) return -1;
+        if (sib.back() == b) return 1;
+        return 0;
+    }
+    void reorderBone(int bone, int delta) {
+        BoneEdit e;
+        e.op = BoneEdit::Op::Reorder;
+        e.bone = bone;
+        e.delta = delta;
+        boneEdit(e);
+    }
     void removeBone(int bone, RemoveMode mode) {
         BoneEdit e;
         e.op = BoneEdit::Op::Remove;
@@ -321,6 +353,10 @@ struct App {
         if (ImGui::MenuItem("Rename...")) openBoneDialog(BoneEdit::Op::Rename, b);
         if (ImGui::MenuItem("Add child bone...")) openBoneDialog(BoneEdit::Op::Add, b);
         if (ImGui::MenuItem("Insert parent bone...")) openBoneDialog(BoneEdit::Op::InsertParent, b);
+        if (ImGui::MenuItem("Move to another parent...", nullptr, false, !root)) openBoneDialog(BoneEdit::Op::Move, b);
+        int place = siblingPlace(b);
+        if (ImGui::MenuItem("Move up", "Alt+Up", false, place == 0 || place == 1)) reorderBone(b, -1);
+        if (ImGui::MenuItem("Move down", "Alt+Down", false, place == 0 || place == -1)) reorderBone(b, 1);
         if (ImGui::MenuItem("Duplicate...", nullptr, false, !root)) openBoneDialog(BoneEdit::Op::Duplicate, b);
         if (ImGui::MenuItem("Duplicate with children", nullptr, false, !root)) {
             BoneEdit e; e.op = BoneEdit::Op::Duplicate; e.bone = b; e.withChildren = true; boneEdit(e);
@@ -336,9 +372,33 @@ struct App {
         if (!m || boneDlg.bone < 0 || boneDlg.bone >= int(m->bones.size())) { boneDlg.open = false; ImGui::CloseCurrentPopup(); ImGui::EndPopup(); return; }
         const std::string& target = m->bones[size_t(boneDlg.bone)].name;
         bool add = boneDlg.op == BoneEdit::Op::Add, ins = boneDlg.op == BoneEdit::Op::InsertParent;
-        ImGui::Text("%s %s", add ? "New child of" : ins ? "New parent for" : boneDlg.op == BoneEdit::Op::Rename ? "Rename" : "Duplicate", target.c_str());
+        ImGui::Text("%s %s", add ? "New child of" : ins ? "New parent for" : boneDlg.op == BoneEdit::Op::Move ? "Move" : boneDlg.op == BoneEdit::Op::Rename ? "Rename" : "Duplicate", target.c_str());
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-        bool enter = ImGui::InputText("Name", boneDlg.name, sizeof boneDlg.name, ImGuiInputTextFlags_EnterReturnsTrue);
+        bool enter = false;
+        bool mv = boneDlg.op == BoneEdit::Op::Move;
+        if (mv) {
+            // pick the new parent: any bone that is not the bone itself, below it, or its current parent
+            std::vector<char> below(m->bones.size(), 0);
+            std::function<void(int)> mk = [&](int x) { below[size_t(x)] = 1; for (int k : m->bones[size_t(x)].children) mk(k); };
+            mk(boneDlg.bone);
+            ImGui::InputText("Filter", boneDlg.filter, sizeof boneDlg.filter);
+            if (ImGui::BeginListBox("New parent", ImVec2(320, 260))) {
+                for (size_t i = 0; i < m->bones.size(); ++i) {
+                    const Bone& bn = m->bones[i];
+                    if (below[i] || int(i) == m->bones[size_t(boneDlg.bone)].parent) continue;
+                    if (boneDlg.filter[0] && bn.name.find(boneDlg.filter) == std::string::npos) continue;
+                    if (bn.kind == BoneKind::SdrMesh || bn.kind == BoneKind::SdrOther) continue;
+                    if (ImGui::Selectable((std::to_string(i) + "  " + bn.name).c_str(), boneDlg.newParent == int(i), ImGuiSelectableFlags_AllowDoubleClick)) {
+                        boneDlg.newParent = int(i);
+                        if (ImGui::IsMouseDoubleClicked(0)) enter = true;
+                    }
+                }
+                ImGui::EndListBox();
+            }
+            ImGui::TextDisabled("%s keeps its world transform; its animation is re-baked\nrelative to the new parent. Tip: you can also drag a bone onto\nanother one in the scene tree.", target.c_str());
+        } else {
+            enter = ImGui::InputText("Name", boneDlg.name, sizeof boneDlg.name, ImGuiInputTextFlags_EnterReturnsTrue);
+        }
         if (ins) {
             int par = m->bones[size_t(boneDlg.bone)].parent;
             ImGui::Checkbox("Place at the bone's position", &boneDlg.atBone);
@@ -360,7 +420,15 @@ struct App {
         bool ok = ImGui::Button("OK") || enter;
         ImGui::SameLine();
         if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) { boneDlg.open = false; ImGui::CloseCurrentPopup(); }
-        if (ok && boneDlg.name[0]) {
+        if (ok && boneDlg.op == BoneEdit::Op::Move && boneDlg.newParent >= 0) {
+            BoneEdit e;
+            e.op = BoneEdit::Op::Move;
+            e.bone = boneDlg.bone;
+            e.newParent = boneDlg.newParent;
+            boneEdit(e);
+            boneDlg.open = false;
+            ImGui::CloseCurrentPopup();
+        } else if (ok && boneDlg.op != BoneEdit::Op::Move && boneDlg.name[0]) {
             BoneEdit e;
             e.op = boneDlg.op;
             e.bone = boneDlg.bone;
@@ -490,8 +558,38 @@ struct App {
             }
             if (ImGui::MenuItem("Export Brawl BRRES (MDL0 v9 + animations)...", nullptr, false, hm))
                 dlg.show("Export Super Smash Bros. Brawl BRRES", true, DP_BRRES, fs::path(doc->path).parent_path().string(), model()->name + ".brres", ".brres");
+            if (ImGui::BeginMenu("COLLADA / PMX export options")) {
+                ImGui::PushItemFlag(ImGuiItemFlags_AutoClosePopups, false);
+                ImGui::MenuItem("DAE: include the current animation", nullptr, &daeCurrentAnim);
+                ImGui::MenuItem("DAE: also one file per animation", nullptr, &daeAllAnims);
+                ImGui::Separator();
+                ImGui::MenuItem("PMX: MikuMikuEffect shaders (.fx + .emd)", nullptr, &pmxEffects);
+                ImGui::MenuItem("PMX: one .fx per material (instead of fx/<name>_all.fx)", nullptr, &pmxFxPerMaterial);
+                ImGui::MenuItem("PMX: keep hidden meshes (show morphs)", nullptr, &pmxHidden);
+                ImGui::Separator();
+                ImGui::SetNextItemWidth(120);
+                ImGui::DragFloat("Scale (DAE and PMX)", &exportScale, 0.01f, 0.001f, 1000.f, "%.3f");
+                ImGui::PopItemFlag();
+                ImGui::EndMenu();
+            }
+            if (ImGui::MenuItem("Export COLLADA (.dae)...", nullptr, false, hm))
+                dlg.show("Export COLLADA", true, DP_DAE, fs::path(doc->path).parent_path().string(), exportName() + ".dae", ".dae");
+            if (ImGui::MenuItem("Export MikuMikuDance PMX + MME shaders (.pmx)...", nullptr, false, hm))
+                dlg.show("Export MikuMikuDance PMX", true, DP_PMX, fs::path(doc->path).parent_path().string(), exportName() + ".pmx", ".pmx");
             if (ImGui::MenuItem("Export all textures...", nullptr, false, hm))
                 dlg.show("Export textures into folder (type a folder name)", true, DP_TEXDIR, fs::path(doc->path).parent_path().string(), model()->name + "_textures", "");
+            ImGui::Separator();
+            if (ImGui::BeginMenu("T-pose reference")) {
+                const TPoseRef* cur = model() ? tPoseRefFor(*model()) : nullptr;
+                ImGui::TextDisabled("In use: %s", cur ? (cur->name + " (" + cur->source + ")").c_str() : "none (controllers keep their rest offsets)");
+                bool bi = builtinTPoseRefsEnabled();
+                if (ImGui::MenuItem("Built-in references (Dialga, Palkia, Giratina, Cresselia, Uxie, Mesprit, Azelf, Darkrai, Arceus)", nullptr, &bi))
+                    setBuiltinTPoseRefs(bi);
+                if (ImGui::MenuItem("Load reference skeleton (.dae)..."))
+                    dlg.show("T-pose reference (COLLADA in T-pose)", false, DP_TPOSE_REF, doc ? fs::path(doc->path).parent_path().string() : "", "", ".dae");
+                if (ImGui::MenuItem("Clear loaded reference", nullptr, false, userTPoseReference() != nullptr)) setTPoseReference(nullptr);
+                ImGui::EndMenu();
+            }
             ImGui::Separator();
             if (ImGui::MenuItem("Quit")) glfwSetWindowShouldClose(win, 1);
             ImGui::EndMenu();
@@ -586,6 +684,22 @@ struct App {
                 if (sel == Sel::Bone && selIdx == b) fl |= ImGuiTreeNodeFlags_Selected;
                 bool open = ImGui::TreeNodeEx((void*)(intptr_t)(b + 1), fl, "%d %s%s", b, bn.name.c_str(), bn.hidden ? " (hidden)" : "");
                 if (ImGui::IsItemClicked()) { sel = Sel::Bone; selIdx = b; vs.selectedBone = b; }
+                // drag a bone onto another one to move it there
+                if (bn.parent >= 0 && ImGui::BeginDragDropSource()) {
+                    ImGui::SetDragDropPayload("FV_BONE", &b, sizeof b);
+                    ImGui::Text("Move %s under...", bn.name.c_str());
+                    ImGui::EndDragDropSource();
+                }
+                if (ImGui::BeginDragDropTarget()) {
+                    if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("FV_BONE")) {
+                        BoneEdit e;
+                        e.op = BoneEdit::Op::Move;
+                        e.bone = *static_cast<const int*>(pl->Data);
+                        e.newParent = b;
+                        if (e.bone != b) boneEdit(e);
+                    }
+                    ImGui::EndDragDropTarget();
+                }
                 if (ImGui::BeginPopupContextItem()) {
                     sel = Sel::Bone; selIdx = b; vs.selectedBone = b;
                     boneMenuItems(b);
@@ -700,6 +814,21 @@ struct App {
         ImGui::SameLine();
         if (ImGui::Button("Insert parent...")) openBoneDialog(BoneEdit::Op::InsertParent, bi);
         ImGui::BeginDisabled(root);
+        if (ImGui::Button("Move to another parent...")) openBoneDialog(BoneEdit::Op::Move, bi);
+        ImGui::EndDisabled();
+        {
+            int place = siblingPlace(bi);
+            ImGui::BeginDisabled(!(place == 0 || place == 1));
+            if (ImGui::ArrowButton("##boneup", ImGuiDir_Up)) reorderBone(bi, -1);
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!(place == 0 || place == -1));
+            if (ImGui::ArrowButton("##bonedown", ImGuiDir_Down)) reorderBone(bi, 1);
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::TextDisabled("Move up / down among its siblings (Alt+Up / Alt+Down)");
+        }
+        ImGui::BeginDisabled(root);
         if (ImGui::Button("Duplicate...")) openBoneDialog(BoneEdit::Op::Duplicate, bi);
         ImGui::SameLine();
         if (ImGui::Button("Duplicate with children")) { BoneEdit e; e.op = BoneEdit::Op::Duplicate; e.bone = bi; e.withChildren = true; boneEdit(e); }
@@ -774,6 +903,59 @@ struct App {
         return c >= 0 && c < 6 ? n[c] : "?";
     }
 
+    // Translucency (XLU pass) and alpha of a material, with the controls that change it.
+    void xluSection(Model* m, const Material& mt) {
+        ImGui::SeparatorText("Translucency");
+        auto field = [&](const char* label) -> const Field* {
+            for (auto& f : mt.fields) if (f.label == label) return &f;
+            return nullptr;
+        };
+        auto write = [&](const Field* f, double v) {
+            if (!f) return;
+            pushUndo();
+            Field fc = *f;
+            int e = entry;
+            queue([this, fc, v, e] { doc->writeField(e, fc, v); }, false);
+        };
+        if (mt.sdr.valid) {
+            ImGui::Text("%s", mt.xlu ? "XLU (translucent pass)" : "Opaque");
+            if (mt.xlu)
+                ImGui::TextDisabled("because %s%s%s", mt.alpha < 0.999f ? "the material alpha is below 1" : "",
+                                    mt.alpha < 0.999f && mt.alphaFromTexture ? " and " : "",
+                                    mt.alphaFromTexture ? (mt.alphaCutout ? "the base texture has cut-out alpha" : "the base texture has alpha") : "");
+            if (const Field* f = field("Alpha")) {
+                int a = alphaDrag >= 0 ? int(alphaDrag) : int(doc->readField(entry, *f));
+                ImGui::SetNextItemWidth(-140);
+                ImGui::SliderInt("Material alpha", &a, 0, 255);
+                if (ImGui::IsItemActive()) alphaDrag = float(a);
+                if (ImGui::IsItemDeactivatedAfterEdit()) write(f, a);
+                if (!ImGui::IsItemActive()) alphaDrag = -1;
+                ImGui::TextDisabled("PBR files have no XLU flag: below 255 the material is drawn translucent.");
+            }
+            return;
+        }
+        bool xlu = mt.hasPE ? (mt.blendMode == 1 || mt.blendMode == 3) : mt.xlu;
+        bool v = xlu;
+        if (ImGui::Checkbox("XLU (translucent pass)", &v)) {
+            if (mt.hasPE) write(field("PE blend mode"), v ? 1 : 0);
+            else if (const Field* f = field("Render flags")) write(f, double(v ? (mt.renderFlags | (1u << 30)) : (mt.renderFlags & ~(1u << 30))));
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", mt.hasPE ? "Writes the PE blend mode (1 = blend SRCALPHA / INVSRCALPHA)." : "Writes render-flags bit 30 (RENDER_XLU).");
+        if (const Field* f = field("Alpha")) {
+            float a = alphaDrag >= 0 ? alphaDrag : float(doc->readField(entry, *f));
+            ImGui::SetNextItemWidth(-140);
+            ImGui::SliderFloat("Material alpha", &a, 0.f, 1.f, "%.3f");
+            if (ImGui::IsItemActive()) alphaDrag = a;
+            if (ImGui::IsItemDeactivatedAfterEdit()) write(f, a);
+            if (!ImGui::IsItemActive()) alphaDrag = -1;
+        }
+        int am = (mt.renderFlags >> 13) & 3;
+        if (!mt.hasPE && am == 0 && mt.alpha < 0.999f)
+            ImGui::TextDisabled("Alpha source is 'compat': the material alpha only applies with render-flags bit 13 (material) set.");
+        if (xlu != (mt.alpha < 0.999f) && !xlu) ImGui::TextDisabled("Alpha below 1 shows only when XLU is on.");
+    }
+
     void inspectMaterial(Model* m) {
         const Material& mt = m->materials[selIdx];
         ImGui::Text("%s", mt.name.c_str());
@@ -788,6 +970,7 @@ struct App {
             ImGui::Text("Alpha source: %s%s%s", am == 0 ? "compat" : am == 1 ? "material" : am == 2 ? "vertex" : "both",
                         mt.xlu ? "   XLU (translucent)" : "", mt.zUpdate ? "" : "   no z-update");
         }
+        xluSection(m, mt);
         ImGui::SeparatorText("Material values");
         drawFields(mt.fields);
         shaderSection(selIdx);
@@ -1022,6 +1205,36 @@ struct App {
                 case DP_OPEN: load(p); break;
                 case DP_SAVEAS: saveTo(p); break;
                 case DP_GLTF: exportGltf(*m, p, true, tposeOn); setStatus("Exported " + p); break;
+                case DP_DAE: {
+                    DaeOptions o;
+                    o.tpose = tposeOn;
+                    o.anim = daeCurrentAnim ? anim : -1;
+                    o.allAnims = daeAllAnims;
+                    o.scale = exportScale;
+                    auto files = exportDae(*m, p, o);
+                    setStatus("Exported " + p + " (" + std::to_string(files.size()) + " files)");
+                    break;
+                }
+                case DP_PMX: {
+                    MmdOptions o;
+                    o.tpose = tposeOn;
+                    o.scale = exportScale;
+                    o.effects = pmxEffects;
+                    o.hiddenMeshes = pmxHidden;
+                    o.fxPerMaterial = pmxFxPerMaterial;
+                    auto files = exportPmx(*m, p, o);
+                    setStatus("Exported " + p + " (" + std::to_string(files.size()) + " files" + (pmxEffects ? ", .fx shaders + .emd" : "") + ")");
+                    break;
+                }
+                case DP_TPOSE_REF: {
+                    auto r = std::make_shared<TPoseRef>(loadTPoseRefDae(p));
+                    float match = m ? tPoseRefMatch(*m, *r) : 0.f;
+                    setTPoseReference(r);
+                    char buf[256];
+                    std::snprintf(buf, sizeof buf, "T-pose reference %s: %zu joints, %.0f%% of this model's bones", p.c_str(), r->joints.size(), 100.0 * match);
+                    setStatus(buf);
+                    break;
+                }
                 case DP_OBJ: exportObj(*m, p, anim >= 0 ? &m->anims[anim] : nullptr, frame, tposeOn); setStatus("Exported " + p); break;
                 case DP_BRRES: {
                     BrresOptions bo = brawlOpt;
@@ -1084,6 +1297,10 @@ struct App {
         if (ctrl && ImGui::IsKeyPressed(ImGuiKey_Z)) queue([this] { doUndo(false); }, true);
         if (ctrl && ImGui::IsKeyPressed(ImGuiKey_Y)) queue([this] { doUndo(true); }, true);
         if (ctrl) return;
+        if (io.KeyAlt && sel == Sel::Bone && model() && selIdx >= 0 && selIdx < int(model()->bones.size())) {
+            if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) { reorderBone(selIdx, -1); return; }
+            if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) { reorderBone(selIdx, 1); return; }
+        }
         if (ImGui::IsKeyPressed(ImGuiKey_F) && model()) cam.frame(*model(), tposeOn ? &pose : nullptr);
         if (ImGui::IsKeyPressed(ImGuiKey_Space)) playing = !playing;
         if (ImGui::IsKeyPressed(ImGuiKey_T)) vs.textures = !vs.textures;

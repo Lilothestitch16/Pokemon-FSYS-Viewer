@@ -53,10 +53,23 @@ GameCube/Wii GPUs have no programmable pixel shaders. A material's "shader" is a
 - **From the command line:** `fsysview shaders <file> <dir>` writes `.tev.txt` and `.frag.glsl` for every material.
 - **Debug views:** normals, UV0, vertex colour, per-bone weight heat-map, first TEV stage only. You can also toggle textures, lighting, wireframe, skeleton, grid, bounding box and culling.
 
+**Translucent (XLU) materials with alpha**
+- Every material inspector has a **Translucency** section that says whether the material is drawn in the opaque or the XLU (translucent) pass, and why. It also has a material-alpha slider.
+- **Colosseum / XD:**
+  - **XLU** checkbox: writes render-flags bit 30 (`RENDER_XLU`), or the PE blend mode when the material has a PE block.
+  - **Material alpha:** the MOBJ alpha. It takes effect when the alpha source includes the material.
+  - In the samples, Ho-Oh's `MOBJ_9` and Rayquaza's `MOBJ_3`, `MOBJ_20`, `MOBJ_26` and `MOBJ_27` are XLU with cut-out texture alpha.
+- **Battle Revolution:** the files have no XLU flag. A material is drawn XLU when its alpha is below 255 or its base texture has transparent texels.
+  - The **Alpha** value writes the alpha byte of both material colours.
+  - Cut-out texture alpha (only fully clear or fully opaque texels) keeps depth writes. Smooth alpha turns them off.
+  - Both use the alpha test GREATER 0, like sysdolphin's XLU default.
+- **Brawl export:** XLU materials get the MDL0 XLU flag and go in the XLU draw list. Their pixel mode blends SRCALPHA / INVSRCALPHA with the same alpha test and depth rule. `tools/brres_check.py` lists the XLU materials it finds.
+
 **Duplicate materials and textures are merged**
-- Two materials that are identical in every respect are listed once. This covers values, shading flags, texture slots and their animation curves, and is common in PBR files, where each mesh node carries its own copy (Cresselia's two `wingMat`s, Dialga's `dialga_body_hard`). Textures that point at the same pixel data are merged the same way.
+- Two materials that are identical in every respect are listed once (Colosseum/XD too: Rayquaza goes from 30 to 19 materials, Groudon from 24 to 18, Kyogre from 16 to 13; the made-up `MOBJ_n` names are not compared). This covers values, shading flags, texture slots and their animation curves, and is common in PBR files, where each mesh node carries its own copy (Cresselia's two `wingMat`s, Dialga's `dialga_body_hard`). Textures that point at the same pixel data are merged the same way.
 - The file keeps every copy. Editing the merged entry writes the same value to all of them, for material colours, flags, slot settings and animation keys. The normal and shiny models therefore stay consistent with themselves.
-- Materials that share a name but really differ (Dialga's third `dialga_body_hard` has different shading flags) are kept and listed with a suffix (`dialga_body_hard_2`). Names therefore stay unique in the editor and in the Brawl export.
+- Dialga's three `dialga_body_hard` copies are one material too. Their shading-flags words differ (`0x1ED` vs `0x185`), but only in bits 3, 5 and 6, which have no known effect. The merge compares only the known bits (0 lit, 1 emission, 2 specular). Editing the flags changes those bits in every copy and leaves each copy's unknown bits as they were.
+- Materials that share a name but differ in a known setting would still be kept and listed with a suffix (`_2`), so names stay unique. None of the nine samples has one.
 - One byte of the PBR texture-slot block ("Tex gen byte 3": 0, 5 or 7) differs between otherwise identical copies in different mesh nodes, and nothing reads it. It is ignored when comparing.
 
 **Textures**
@@ -87,6 +100,8 @@ GameCube/Wii GPUs have no programmable pixel shaders. A material's "shader" is a
 **Export**
 - glTF 2.0 binary (`.glb`): skeleton, skin weights, materials, embedded textures and every skeletal animation. All eight sample models pass the Khronos glTF validator with 0 errors and 0 warnings.
 - Wavefront OBJ + MTL + PNG, either at the rest pose or at any animation frame.
+- **COLLADA** (`.dae`, see below): skeleton, skinned meshes with normals, every UV layer and vertex colours, materials and textures, animations.
+- **MikuMikuDance PMX 2.0** with **MikuMikuEffect** shaders (`.fx`) and an effect map (`.emd`), see below.
 - Headless PNG rendering from the command line.
 - **Super Smash Bros. Brawl BRRES** (see below): MDL0 version 9, TEX0/PLT0, CHR0 v4, SRT0 v4, PAT0 v3, CLR0 v3, VIS0 v3, SHP0 v3.
 
@@ -97,17 +112,29 @@ Every model can be shown and exported in its **T-pose**: the bind pose the artis
 - **Editor:** models open in their T-pose. Choose an animation or `(rest pose)` in the animation list, press Play, or press **P** to toggle. The camera reframes to the pose. While the T-pose is shown, glTF, OBJ and Brawl exports from the File menu use it.
 - **CLI:** the T-pose is the default for `export`, `render` and `brawl`; add `--rest-pose` to use the game's rest pose instead. An explicit `--anim N --frame F` always shows that frame.
 
-How it is built: bones that have an inverse bind matrix are placed exactly at that matrix's inverse. Every other bone (effect points, controllers, helpers) keeps its rest offset from its parent. Skinned vertices therefore land on their original modelled positions.
+How it is built: bones that have an inverse bind matrix are placed exactly at that matrix's inverse, so skinned vertices land on their original modelled positions. Bones without one (controllers such as `center`, `dialga_cont` or `cont_hip`, effect points, helpers) have no recorded T-pose. They take their offset from a **reference skeleton** when one matches the model, otherwise they keep their rest offset from their parent.
 
-Checked against the Dialga, Palkia and Giratina COLLADA reference models (IONET exports of the Battle Revolution models):
+**Built-in reference skeletons.** fsysview ships the T-pose skeletons of nine Battle Revolution models, taken from COLLADA (IONET) exports of them: Dialga, Palkia, Giratina, Cresselia, Uxie (`yuxie`), Mesprit (`emrit`), Azelf (`agnome`), Darkrai and Arceus. A model uses the one whose joint names cover at least 90% of its bones; the root bone's name breaks ties. They are generated into `src/scene/tpose_refs_data.cpp` by `tools/make_tpose_refs.py`.
 
-| Model | Vertices vs. reference (max distance) | Bones matching the reference skeleton |
+- **Any other skeleton:** load a `.dae` in its T-pose with **File > T-pose reference > Load reference skeleton**, or pass `--tpose-ref model.dae` to any command. It applies to every model whose bones it matches (at least half of them).
+- **Off:** **File > T-pose reference > Built-in references**, or `--no-tpose-refs` (controllers then keep their rest offsets, which follow the game's Maya pivots).
+- **Check:** `fsysview tpose-check <file> <reference.dae>` lists every bone that differs by more than 0.01 (`-v`: every bone).
+
+Checked with `tpose-check` and `tools/tpose_vs_dae.py`:
+
+| Model | Vertices vs. reference (max distance) | Bones: worst difference, bound / controllers and other unbound |
 |---|---|---|
-| Dialga | 0.008 (model is 79 units tall) | 108 / 109 |
-| Palkia | 0.016 (68 units) | 102 / 105 |
-| Giratina | 0.013 (57 units) | 109 / 110 |
+| Cresselia | 0.0008 (22 units tall) | 0.0003 / 0.0008 |
+| Dialga | 0.008 (79 units) | 0.005 / 0.006 |
+| Palkia | 0.016 (68 units) | 0.015 / 0.015 |
+| Giratina | 0.013 (57 units) | 0.010 / 0.006 |
+| Uxie (pkx_480) | 0.0007 (4.7 units) | 0.0007 / 0.0007 |
+| Mesprit (pkx_481) | 0.0018 (4.8 units) | 0.0014 / 0.0003 |
+| Azelf (pkx_482) | 0.0007 (4.7 units) | 0.0007 / 0.0007 |
+| Darkrai (pkx_491) | 0.0039 (23 units) | 0.0039 / 0.0040 |
+| Arceus (pkx_493) | 0.0073 (23 units) | 0.0064 / 0.0066 |
 
-The rest pose is off by up to 20 units on the same models. Five bones differ from the reference skeletons, only in position: `dialga_cont`, `cont_hip`, `cont_spine`, `cont_neck1` and Giratina's `center`. They are controller bones with Maya rotate pivots, and no vertices are weighted to them. fsysview places them with the pivots, which matches how they animate in the game. The reference exporter appears to ignore the pivots.
+The small bound-bone differences are rounding in the reference files' joint chains; fsysview's bound bones come from the game's own inverse bind matrices. Before the references, nine controllers were up to 9.3 units away from the reference skeletons; they now match. They are `dialga_cont`, `cont_hip`, `cont_spine`, `cont_neck1`, Giratina's `center`, and Arceus's four `*_leg_orient` bones. Uxie, Mesprit, Azelf, Cresselia and Darkrai already matched without a reference.
 
 ## Brawl export (MDL0 v9 + CHR0 / SRT0 / PAT0 / CLR0 / VIS0 / SHP0)
 
@@ -151,6 +178,65 @@ Which files the samples produce: CHR0 for every animation; SRT0 for every animat
 - The Dialga eye SRT0 reproduces the raw game curve frame for frame (`tx_wink`: V = 0, 0, 0.125, 0.125, 0.25, 0.25, 0.125, 0.125, 0).
 - The synthetic test checks PAT0 keys; VIS0 bits (off for exactly the collapsed frames); and SHP0, by blending the decoded shape arrays with the decoded weights and skinning with CHR0. That matches the viewer to 0.02% of the model's size; without SHP0 it is off by 3%.
 
+## COLLADA export (.dae)
+
+`fsysview dae <file> out.dae [--entry N] [--anim N] [--all-anims] [--scale S] [--rest-pose]`, or **File > Export COLLADA** (options under **File > COLLADA / PMX export options**). `export <file> out.dae` works too.
+
+- COLLADA 1.4.1, Y up, game units.
+- **Skeleton:** one joint node per bone with its name, in the T-pose (or the rest pose with `--rest-pose`; the skin is the same either way).
+- **Meshes:** one geometry, one skin controller and one scene node per mesh. Positions are in the T-pose. Each mesh has normals (the game's), every UV layer (`TEXCOORD` sets 0 to 3, V flipped to the COLLADA convention), vertex colours (`COLOR`) and counter-clockwise triangles.
+- **Rigging:** every bone is a joint of every skin; the inverse bind matrices are the T-pose's; up to four weights per vertex, normalised.
+- **Materials:** `profile_COMMON` phong with the base texture as diffuse (wrap and mirror modes kept), ambient, specular, shininess, transparency, `<constant>` for unlit Battle Revolution materials. Double-sided meshes get the MAYA / MAX3D `double_sided` extras. Textures go to `out_textures/`.
+- **Animations:** `--anim N` adds one animation to the file (every bone's local matrix on every frame, LINEAR, with an animation clip). `--all-anims` also writes `out_<animation>.dae` for each animation.
+- Hidden meshes are kept and tagged with an `fsysview` `<extra>`.
+
+Checked with `tools/dae_check.py`, which loads the file with pycollada and skins it itself: the vertices match the OBJ export of the same pose to within 0.00008 units, in the T-pose and at animation frames, on all nine samples.
+
+## MikuMikuDance export (.pmx + MikuMikuEffect .fx + .emd)
+
+`fsysview pmx <file> out.pmx [--entry N] [--scale S] [--rest-pose] [--no-fx] [--no-hidden] [--fx-per-material]`. MMD models are about 20 units tall; Uxie, Mesprit and Azelf are under 5, so `--scale 4` suits them., or **File > Export MikuMikuDance PMX**.
+
+Writes:
+
+```
+out.pmx         the model (PMX 2.0)
+out_tex/        textures (PNG)
+fx/out_all.fx   MikuMikuEffect shader for the whole model (--fx-per-material: out_fx/<material>.fx)
+out.emd         MikuMikuEffect effect map: assigns the .fx to the model
+```
+
+**PMX contents**
+- MMD is left-handed and its models face -z, so positions and normals are mirrored in z. The game's clockwise triangles are then the clockwise front faces MMD expects.
+- **Vertices:** position, the game's normals, UV0, and three additional UVs: 1 = vertex colour, 2 = (UV1, UV2), 3 = (UV3).
+- **Rigging:** BDEF1, BDEF2 or BDEF4 (the four largest weights, renormalised).
+- **Materials:** one per mesh (MME subsets map to meshes), opaque meshes first, translucent ones after. Each has its diffuse, alpha, specular, shininess, ambient, double-sided flag, base texture, and the reflection layer as a sphere map. The memo names the game material and its `.fx`.
+- **Bones:** every bone with its world position, parent, tail (first child) and local axes from the bind pose. All are rotatable, movable and operable.
+- **Morphs:** the game's shape targets become vertex morphs. Hidden meshes are written with alpha 0, and each gets a "show <mesh>" material morph (`--no-hidden` leaves them out).
+- **Display frames:** Root, 表情 (morphs) and Bones. No rigid bodies or joints.
+- The model is named after the Pokémon (the root bone for Battle Revolution models).
+
+**Shaders (.fx).** By default there is one file for the whole model, `fx/<name>_all.fx`, laid out like a stage's `map_all.fx`. Each game material gets its own pixel shader and a technique pair, which MME picks per PMX material through `string Subset`. With `--fx-per-material` (or the option in **File > COLLADA / PMX export options**), each material gets its own file in `out_fx/` and the `.emd` assigns them one by one. Each shader is the material's decompiled TEV program translated to HLSL (vs_3_0 / ps_3_0). The game's stage listing is included as comments.
+- Its constants and texture matrices are baked in. Every texture layer is loaded with `ResourceName`, so multi-texture materials (emission, specular and environment layers, toon ramps) render as in the viewer.
+- Lighting follows MMD's light (direction and colour). MMD's default light colour gives fsysview's default lighting, and a **Light scale** slider adjusts it.
+- The pixel-engine settings become pass states and an alpha test. Outlines are off, as in the games.
+- Material morphs still work: the shader scales its alpha by the material's morphed alpha.
+
+**Effect map (.emd).** MikuMikuEffect's per-model effect file:
+
+```
+[Info]
+Version = 3
+
+[Effect]
+Obj = fx\out_all.fx
+```
+
+With `--fx-per-material` it is `Obj = none` followed by one `Obj[n] = out_fx\<material>.fx` line per PMX material.
+
+MME loads it automatically when it has the model's name and sits next to it. It can also be loaded from MME's effect-assignment dialog.
+
+Checked with `tools/pmx_check.py`, which parses every section to the last byte and checks indices, weights, face counts, parents and morphs. Its positions match the OBJ export (mirrored) to within 0.00008 units, and the Battle Revolution triangles are 100% clockwise-front. Every generated `.fx` (94 per-material files across the samples, and the whole-model files of the fifteen models) compiles in `tools/fx_check.py`, which uses glslang's HLSL front end after stripping the effect-framework syntax. No Windows or Direct3D compiler was available to run fxc, and the files have not been loaded in MikuMikuDance itself.
+
 ## Bone editing (add, duplicate, rename, remove)
 
 Right-click a bone in the scene tree, or use the buttons in the bone inspector (also **Edit → Selected bone**):
@@ -159,6 +245,8 @@ Right-click a bone in the scene tree, or use the buttons in the bone inspector (
 |---|---|
 | **Rename...** | Stores the new name in the file (HSD: the joint's name field; SDR: the node's name string). |
 | **Add child bone...** | A new joint under the clicked bone, with a rest position / rotation / scale relative to it. |
+| **Move up / Move down** | Swaps the bone with its previous / next sibling (also Alt+Up / Alt+Down, or the arrow buttons in the bone inspector; CLI `--move-up BONE`, `--move-down BONE`). Only the order changes: transforms, weights and animation stay the same, and the animation trees are re-linked to match. |
+| **Move to another parent...** | Puts the bone, with everything below it, under a bone you pick (filterable list), or drag a bone onto another one in the scene tree. The bone keeps its world transform in the rest pose and on every animation frame: its rest pose and animation are re-expressed relative to the new parent and baked per frame. Skinned meshes are unaffected. If skinned (envelope) meshes are drawn below it on Colosseum/XD and its skeleton frame would change, it becomes a skeleton root so those meshes keep their frame. To shift a bone's position instead, edit its Translation / Rotation / Scale fields in the bone inspector. |
 | **Insert parent bone...** | A new joint between the clicked bone and its parent (or above the root). You can place it at the bone's position (the default) or give a transform relative to the old parent. The bone keeps its world transform; when the new parent isn't at the identity, the bone's rest pose and animation are rebased onto it. On PBR mesh nodes the new parent must sit at the identity, since mesh nodes keep no transform. |
 | **Duplicate...** | A copy of the joint next to the original. It shares the original's animation, so it moves with it. Meshes stay on the original. |
 | **Duplicate with children** | The same, for the joint and every joint below it. |
@@ -180,6 +268,7 @@ Command line (edits run in order; a bone is an index or a name from `fsysview bo
 ```
 fsysview bones pkx_groudon.fsys                                   list the skeleton
 fsysview bones pkx_483.fsys out.fsys --rename neck_a NeckA --add head_a horn_tip --at 0,5,0 --rot 0,0,30
+fsysview bones pkx_488.fsys out.fsys --move ct_bust head --move tail1 hips --move-up wingR1
 fsysview bones pkx_488.fsys out.fsys --insert-parent cresselia trans_root --insert-parent neck neck_base --at-bone
 fsysview bones pkx_lugia.fsys out.fsys --duplicate-tree JOBJ_64 --as wing_copy --remove JOBJ_70 --remove-delete JOBJ_10
           options: --entry N, --this-entry-only (PBR: do not mirror the edit to the shiny / normal twin)
@@ -204,10 +293,52 @@ How it was checked:
   - skinned triangles at rest, in the bind pose and on animation frames;
   - expected bone and triangle counts.
 - It ran on every bone of all nine samples (the original eight plus Cresselia) with remove, remove + delete parts, duplicate, duplicate with children, add, rename, insert parent at the identity, and insert parent with a rotation, offset and scale: 5,768 edits.
+  - Moving every bone under a distant bone was run on all nine samples as well: 696 passed, none failed, 25 refused (roots and PBR mesh nodes).
+  - Moving every bone up and down: 738 passed, none failed; the 704 refusals are bones that were already first or last among their siblings.
   - Results: 5,638 passed and none failed. The other 130 were the documented refusals (root bones, hidden mesh joints, PBR mesh nodes, and PBR joints with no joint above to take their weights, e.g. `root` and Cresselia's `hips`).
   - Approximated runs: only the non-uniform-scale cases, which are reported as notes.
 - Edited models also pass the BRRES checker (rest and animated CHR0 poses) and the glTF pose check.
 - **Not tested on hardware:** the results have not been run on a console or emulator. New data is appended in the same formats the game files use; the game's own loader may still be stricter about details that can't be checked here.
+
+## 3ds Max importer (fsysview_import.ms)
+
+`fsysview_import.ms` imports .fsys archives from all three games into 3ds Max (2014 or newer). Use **MAXScript → Run Script...**, then:
+1. Point it at `fsysview.exe` once; it's found automatically when it sits next to the script.
+2. **Open .fsys...** converts the archive and lists its models. A Battle Revolution archive has a normal and a shiny model.
+3. Choose an animation, or none, and the options, then press **Import**.
+
+What gets imported:
+
+| Part | In 3ds Max |
+|---|---|
+| Skeleton | Max Bones in the bind (T) pose the meshes were modelled in, linked in their hierarchy, all under a `<model>_root` helper. With no animation chosen, you can use the rest pose instead. |
+| Meshes | Editable meshes with UVs and vertex colours. Vertices split only for UVs are welded, so smoothing runs across UV seams. Hidden parts (alternate meshes on hidden joints) are imported but hidden. |
+| Skinning | A Skin modifier with the game's weights (up to 4 per vertex), envelopes and rigid parts included. |
+| Materials | Standard materials: diffuse / ambient / specular colours, the base texture (PNG) with tiling and mirroring, and material alpha. XLU and cut-out materials get an opacity map from the texture alpha. Unlit PBR materials (Cresselia's wings) get full self-illumination. |
+| Animation | One animation, or all of them back to back with a frame tag at the start of each. Every bone is keyed on every frame at the game's frame rate, with the frame rate set to match. |
+
+T-pose:
+- Without an animation the skeleton comes in the T-pose (the bind pose the meshes were modelled and skinned in), or the rest pose if chosen.
+- **Key a T-pose on frame 0** puts a T-pose key on frame 0 and starts the animation(s) on frame 1, with a "T-pose" frame tag.
+- After an import, the **T-pose** and **Rest pose** buttons switch the skeleton between the two. When the bones are animated, they key the pose on the current frame instead, so the animation isn't shifted.
+
+Options: scale, bone display size, Skin modifier on or off (off links each mesh to its owner bone), bone hierarchy on or off, and whether hidden parts are imported.
+
+**Game normals** (on by default): sets the game's own vertex normals as explicit normals, so shading and hard edges look as they do in the game rather than as Max's smoothing groups would make them. They go through an Edit Normals modifier that is collapsed into the Editable Mesh, below the Skin modifier, so the normals deform with the skin. The `.fvm` file (version 2) stores them in the bind pose; `tools/fvm_check.py` confirms they match fsysview's OBJ export to within 1e-6.
+
+How it works:
+- The script runs `fsysview.exe max <file.fsys> <folder>`. This writes one `.fvm` file per model plus its textures as PNG, in `<archive>_fsysview` next to the .fsys, or in the temp folder if that one can't be written.
+- The script then builds the scene from those files.
+- The decoding is the same reverse-engineered code the viewer and the other exports use. The file layout is described in `src/export/exporters.cpp` (`exportMax`), and the data is already converted to Max's Z-up axes.
+
+Checked:
+- `tools/fvm_check.py` reads an `.fvm` exactly as the script does and poses it with 3ds Max Skin math. It then compares the result with fsysview's own export of the same pose.
+- All nine sample archives match in the bind pose, the rest pose and on animation frames, to within 0.0001 units.
+- The MaxScript itself could not be run here (no 3ds Max). Report any error it prints in the MAXScript Listener.
+
+Limits:
+- Shear can't be stored in Max bone keys. The only case is bones under a non-uniformly scaled parent (e.g. Groudon's `JOBJ_60` animation); untick "Link bones" to key every bone in world space instead.
+- Material effects beyond the base texture are not rebuilt in Max materials. That covers the extra TEV stages, environment / specular maps and texture animation.
 
 ## Building
 
@@ -218,7 +349,12 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 ```
 
-- **Windows (Visual Studio 2019+):** open the folder in VS ("Open Folder") or run the two commands above from a Developer prompt.
+- **Windows, Visual Studio solution:** open `fsysview.sln` in Visual Studio 2022 (toolset v143, "Desktop development with C++"), pick `Release | x64` and build. Nothing needs to be downloaded or installed:
+  - The solution has five projects: `fsysview` (the program), `fsyscore` (formats, editing, export), and the bundled `imgui`, `glad` and `glfw` (GLFW 3.4, Windows backend, in `third_party/glfw`).
+  - Output goes to `bin\x64\Release\fsysview.exe` and intermediates to `obj\`.
+  - The debugger's working directory is the solution folder; set command arguments (e.g. a `.fsys` path) in the `fsysview` project's Debugging properties.
+  - For Visual Studio 2019, retarget the projects to v142 when asked.
+- **Windows, CMake:** open the folder in VS ("Open Folder") or run the two commands above from a Developer prompt. The bundled GLFW is used on Windows when no installed one is found.
 - **Linux:** `sudo apt install build-essential cmake libglfw3-dev libgl-dev`, then build as above.
 - **macOS:** `brew install cmake glfw`, then build as above.
 - **Headless / CLI only:** add `-DFSYSVIEW_GUI=OFF`. This needs no OpenGL and drops the `render` command.
@@ -234,13 +370,19 @@ fsysview extract <file> <dir>                  write decompressed entries (.pkx 
 fsysview textures <file> <dir>                 every texture as PNG
 fsysview export <file> out.glb [--rest-pose]       glTF with skeleton, skin, materials, animations
 fsysview export <file> out.obj [--anim N --frame F] [--rest-pose]
+fsysview dae <file> out.dae [--anim N] [--all-anims] [--scale S] [--rest-pose]
+                                               COLLADA: skeleton, skinned meshes, normals, UV layers, colours, materials, animations
+fsysview pmx <file> out.pmx [--scale S] [--rest-pose] [--no-fx] [--no-hidden] [--fx-per-material]
+                                               MikuMikuDance PMX 2.0 + MikuMikuEffect .fx shaders + .emd effect map
+fsysview tpose-check <file> reference.dae [-v] compare the T-pose skeleton with a COLLADA skeleton
+  (any command) --tpose-ref ref.dae | --no-tpose-refs   T-pose reference skeleton for controller bones
 fsysview replace-texture <file> <entry> <tex#> new.png out.fsys [--keep-palette]
 fsysview replace-entry <file> <entry> raw.bin out.fsys
 fsysview shaders <file> <dir>                 decompiled TEV listing + GLSL per material
 fsysview repack <file> out.fsys                rebuild + verify
 fsysview bones <file> [out.fsys EDITS...]      list the skeleton, or rename / add / duplicate / remove bones
                                                (--rename B NAME, --add PARENT NAME [--at X,Y,Z --rot X,Y,Z --scale X,Y,Z],
-                                                --insert-parent B NAME [--at ... | --at-bone],
+                                                --insert-parent B NAME [--at ... | --at-bone], --move B NEWPARENT,
                                                 --duplicate B, --duplicate-tree B [--as NAME], --remove B, --remove-delete B)
 fsysview brawl <file> out.brres [--entry N] [--name NAME] [--no-anims] [--rest-pose]
                                                Brawl BRRES: MDL0 v9 + shaders, TEX0/PLT0, CHR0 v4, SRT0 v4,
@@ -289,15 +431,19 @@ Every editable value remembers its byte offset inside the decompressed entry. An
 ## Layout
 
 ```
-src/util      binary I/O, LZSS, math, PNG I/O
+src/util      binary I/O, LZSS, math, PNG I/O, small XML reader
 src/formats   fsys, gxtexture, hsd (Colosseum/XD), pkx, sdr (PBR), datfile (editable HSD .dat)
 src/edit      bone editing: bone_edit (API, PKX splice), bone_edit_hsd, bone_edit_sdr
 src/scene     unified model, pose evaluation, skinning, Document (editing),
-              tev.cpp = shader decompiler (TEV programs -> listing / GLSL)
+              tev.cpp = shader decompiler (TEV programs -> listing / GLSL / MME HLSL),
+              tpose_ref = reference T-pose skeletons (tpose_refs_data.cpp: the nine built-in ones)
 src/render    OpenGL renderer + GX-style shader
 src/export    glTF / OBJ / PNG exporters, text dumps,
-              brres.cpp = Brawl BRRES writer (MDL0 v9, TEX0, PLT0, CHR0, SRT0, PAT0, CLR0, VIS0, SHP0)
-tools         independent BRRES checker and GX TEV simulator (Python), bone edit test (C++)
+              brres.cpp = Brawl BRRES writer (MDL0 v9, TEX0, PLT0, CHR0, SRT0, PAT0, CLR0, VIS0, SHP0),
+              collada.cpp = COLLADA writer, mmd.cpp = PMX 2.0 + MME .fx / .emd writer
+maxscript     fsysview_import.ms: 3ds Max importer (uses fsysview.exe max)
+tools         independent BRRES checker and GX TEV simulator (Python), bone edit test (C++),
+              dae_check / pmx_check / fx_check (exports), make_tpose_refs (built-in T-pose table)
 src/app       CLI, ImGui editor, offscreen renderer
 ```
 

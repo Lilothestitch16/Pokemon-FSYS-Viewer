@@ -1489,7 +1489,9 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
         int blendOn = 0, src = 4, dst = 5, subtract = 0;
         if (sm && sm->sdr.valid && sm->xlu) {
             blendOn = 1;
-            zUpdate = 0;
+            zUpdate = sm->alpha >= 0.999f && sm->alphaCutout ? 1 : 0;
+            comp0 = comp1 = 4;  // alpha test GREATER 0
+            aop = 0;
         } else if (sm && !sm->sdr.valid) {
             if (sm->hasPE) {
                 comp0 = sm->alphaComp0; comp1 = sm->alphaComp1; aop = sm->alphaOp; ref0 = sm->alphaRef0; ref1 = sm->alphaRef1;

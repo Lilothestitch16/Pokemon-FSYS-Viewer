@@ -25,12 +25,14 @@ struct BoneEditResult {
 };
 
 struct BoneEdit {
-    enum class Op { Rename, Add, Duplicate, Remove, InsertParent } op = Op::Rename;
+    enum class Op { Rename, Add, Duplicate, Remove, InsertParent, Move, Reorder } op = Op::Rename;
     int bone = -1;              // target (Add: parent; InsertParent: the bone that gets a new parent)
     std::string name;           // Rename / Add / Duplicate (empty: "<name>_copy")
     Vec3 trans, rot, scale{1, 1, 1};  // Add / InsertParent: rest pose relative to the (old) parent (rot in radians)
     bool atBone = false;        // InsertParent: put the new parent at the bone's own rest position
     bool withChildren = false;  // Duplicate
+    int newParent = -1;         // Move: the bone (with everything below it) goes under this bone
+    int delta = 0;              // Reorder: -1 moves the bone up among its siblings, +1 down
     RemoveMode mode = RemoveMode::MoveToParent;
 };
 

@@ -79,6 +79,8 @@ public:
             case BoneEdit::Op::Duplicate: duplicate(e); break;
             case BoneEdit::Op::Remove: remove(e.bone, e.mode); break;
             case BoneEdit::Op::InsertParent: insertParent(e); break;
+            case BoneEdit::Op::Move: move(e.bone, e.newParent); break;
+            case BoneEdit::Op::Reorder: reorder(e.bone, e.delta); break;
         }
         file_ = D.serialize();
         return res;
@@ -270,6 +272,103 @@ private:
         relink();
         res.message = "added " + e.name + " under " + m.bones[parent].name;
         res.newBoneName = e.name;
+    }
+
+    // ----------------------------------------------------------- reorder
+    // Sibling order only: transforms, skinning and animation do not change. The
+    // animation trees follow because they are re-linked from the joint tree.
+    void reorder(int b, int delta) {
+        auto& sib = siblings(b);
+        long i = long(std::find(sib.begin(), sib.end(), b) - sib.begin()), j = i + delta;
+        std::swap(sib[size_t(i)], sib[size_t(j)]);
+        int other = sib[size_t(i)];
+        freezeNames();
+        relink();
+        res.message = "moved " + m.bones[size_t(b)].name + (delta < 0 ? " up, above " : " down, below ") + m.bones[size_t(other)].name;
+        res.newBoneName = m.bones[size_t(b)].name;
+    }
+
+    // -------------------------------------------------------------- move
+    void move(int c, int q) {
+        int p = nodes[c].parent;
+        if (nodes[q].group != nodes[c].group) throw FormatError("the new parent belongs to another skeleton in this file");
+        if (D.u32(nodes[c].off + 4) & J_SKELROOT)
+            res.warnings.push_back(nodes[c].name + " is a skeleton root; meshes skinned below it keep their own frame");
+        Pose rest;
+        restPose(m, rest);
+        // the skeleton after the move (bones only), for the envelope pre-matrices
+        Model after;
+        after.bones = m.bones;
+        auto& ok = after.bones[size_t(p)].children;
+        ok.erase(std::find(ok.begin(), ok.end(), c));
+        after.bones[size_t(q)].children.push_back(c);
+        Bone& cb = after.bones[size_t(c)];
+        cb.parent = q;
+        Mat4 L = rest.world[size_t(q)].inverse() * rest.world[size_t(p)] * rest.local[size_t(c)];
+        decomposeEuler(L, cb.scale, cb.rot, cb.trans);
+        cb.useQuat = false;
+        // finishPose needs parents before children: the moved subtree may now sit above its parent's index
+        Pose restAfter;
+        {
+            restAfter.local.assign(after.bones.size(), Mat4());
+            restAfter.world.assign(after.bones.size(), Mat4());
+            for (size_t i = 0; i < after.bones.size(); ++i) {
+                const Bone& bn = after.bones[i];
+                restAfter.local[i] = boneLocal(bn, bn.rot, bn.scale, bn.trans, nullptr);
+            }
+            std::function<void(int, const Mat4&)> w = [&](int x, const Mat4& pw) {
+                restAfter.world[size_t(x)] = pw * restAfter.local[size_t(x)];
+                for (int k : after.bones[size_t(x)].children) w(k, restAfter.world[size_t(x)]);
+            };
+            for (size_t i = 0; i < after.bones.size(); ++i) if (after.bones[i].parent < 0) w(int(i), Mat4());
+        }
+        std::vector<char> inSub(nodes.size(), 0);
+        std::function<void(int)> mark = [&](int x) { inSub[size_t(x)] = 1; for (int k : nodes[size_t(x)].kids) mark(k); };
+        mark(c);
+        // Envelope meshes below the bone are drawn relative to their skeleton frame (the nearest
+        // SKELETON / SKELETON_ROOT ancestor). If that frame would change, the bone becomes a
+        // skeleton root itself so the meshes keep a frame that moves with them.
+        bool envBelow = false;
+        for (auto& qq : allPobjs()) envBelow |= qq.ptype == 2 && inSub[size_t(qq.owner)] && triCount(qq.pobj) > 0;
+        bool newRoot = envBelow && !(m.bones[size_t(c)].flags & (J_SKEL | J_SKELROOT));
+        if (newRoot) {
+            after.bones[size_t(c)].flags |= J_SKELROOT;
+            int x = p;
+            while (x >= 0 && !(m.bones[size_t(x)].flags & (J_SKEL | J_SKELROOT))) x = m.bones[size_t(x)].parent;
+            bool varies = false;
+            Pose ps;
+            for (auto& A : m.anims) {
+                for (int f = 0; f <= int(A.frameCount) && !varies; f += std::max(1, int(A.frameCount) / 8)) {
+                    evaluatePose(m, &A, float(f), ps);
+                    Mat4 rel = (x >= 0 ? ps.world[size_t(x)].inverse() : Mat4()) * ps.world[size_t(c)];
+                    Mat4 rel0 = (x >= 0 ? rest.world[size_t(x)].inverse() : Mat4()) * rest.world[size_t(c)];
+                    varies = matDiff(rel, rel0) > 1e-4f;
+                }
+            }
+            res.warnings.push_back(nodes[c].name + " is now a skeleton root, so the skinned meshes below it keep their frame" +
+                                   std::string(varies ? "; it moves relative to its old skeleton frame in some animations, so those meshes are approximated there" : ""));
+        }
+        for (auto& qq : allPobjs())
+            if (qq.ptype == 2 && inSub[size_t(qq.owner)] && triCount(qq.pobj))
+                applyEnvCorrections(qq.pobj, envCorrections(qq.pobj, qq.owner, qq.owner, -2, -2, after, rest, restAfter));
+        // the bone keeps its world transform: new local = inverse(new parent) * old parent * local, baked
+        leftFn = [p, q](const Pose& ps) { return ps.world[size_t(q)].inverse() * ps.world[size_t(p)]; };
+        reparentChild(-1, c, rest);
+        leftFn = nullptr;
+        for (auto& [child, list] : shearAnims) {
+            std::string l;
+            for (int a : list) l += (l.empty() ? "" : ", ") + std::to_string(a);
+            res.warnings.push_back(child + ": non-uniform scale between the old and new parent in animation(s) " + l + " is approximated");
+        }
+        if (newRoot) D.w32(nodes[c].off + 4, D.u32(nodes[c].off + 4) | J_SKELROOT);
+        auto& sib = siblings(c);
+        sib.erase(std::find(sib.begin(), sib.end(), c));
+        nodes[size_t(q)].kids.push_back(c);
+        nodes[size_t(c)].parent = q;
+        freezeNames();
+        relink();
+        res.message = "moved " + m.bones[size_t(c)].name + " from " + m.bones[size_t(p)].name + " to " + m.bones[size_t(q)].name;
+        res.newBoneName = m.bones[size_t(c)].name;
     }
 
     // ----------------------------------------------------- insert parent
@@ -762,7 +861,8 @@ private:
     // b < 0: the child is moved under a new joint whose local matrix is the
     // inverse of `fixedLeft` (insert parent), i.e. new local = fixedLeft * local
     Mat4 fixedLeft;
-    Mat4 leftOf(const Pose& p, int b) const { return b >= 0 ? p.local[size_t(b)] : fixedLeft; }
+    std::function<Mat4(const Pose&)> leftFn;  // move: per-pose left matrix (bake every animation)
+    Mat4 leftOf(const Pose& p, int b) const { return leftFn ? leftFn(p) : b >= 0 ? p.local[size_t(b)] : fixedLeft; }
 
     void reparentChild(int b, int c, const Pose& rest) {
         Mat4 M = leftOf(rest, b) * rest.local[c];
@@ -782,7 +882,7 @@ private:
             if (t.kind != 0) continue;
             uint32_t nb = b >= 0 ? t.nodeOf[b] : NIL, nc = t.nodeOf[c];
             uint32_t aB = nb != NIL ? P(nb + 8) : NIL, aC = nc != NIL ? P(nc + 8) : NIL;
-            if (aB == NIL && aC == NIL) continue;
+            if (aB == NIL && aC == NIL && !leftFn) continue;
             if (size_t(t.index) >= m.anims.size()) continue;
             const Animation& A = m.anims[size_t(t.index)];
             int frames = std::max(1, int(std::ceil(A.frameCount - 1e-3f)));
@@ -820,9 +920,17 @@ private:
                 for (uint32_t f = P(aB + 8), g = 0; f != NIL && g < 64; f = P(f), ++g)
                     if (!isSrtTrack(D.u8(f + 0x0C)))
                         res.warnings.push_back("a non-transform track (type " + std::to_string(D.u8(f + 0x0C)) + ") of the removed bone in animation " + std::to_string(t.index) + " was dropped");
+            if (fobjs.empty() && nc == NIL) continue;
             uint32_t node = nc != NIL ? nc : (t.nodeOf[c] = D.alloc(0x14));
             if (fobjs.empty()) { D.clearPtr(node + 8); continue; }
-            uint32_t na = D.allocCopy(aC != NIL ? aC : aB, 0x10);
+            uint32_t na;
+            if (aC != NIL || aB != NIL) na = D.allocCopy(aC != NIL ? aC : aB, 0x10);
+            else {  // the bone had no animation here: copy the flags of another joint's AOBJ in the same animation
+                na = D.alloc(0x10);
+                for (size_t k = 0; k < nodes.size(); ++k)
+                    if (t.nodeOf[k] != NIL && P(t.nodeOf[k] + 8) != NIL) { D.w32(na, D.u32(P(t.nodeOf[k] + 8))); break; }
+                D.wf(na + 4, A.frameCount);
+            }
             float end = std::max(aB != NIL ? D.f32(aB + 4) : 0.f, aC != NIL ? D.f32(aC + 4) : 0.f);
             D.wf(na + 4, end);
             D.setPtr(na + 8, fobjs[0]);
