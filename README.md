@@ -531,3 +531,14 @@ Format knowledge cross-checked against:
 All three were checked against the actual game files.
 
 Third-party code: Dear ImGui (MIT), GLFW (zlib), glad (MIT/Apache-2.0), stb (public domain / MIT).
+
+## Previews
+
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/ebb357a6-82ed-4574-8842-8c80e21d952d" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/56cba470-5f09-4767-a82a-76a46c82523f" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/a09c0425-ac47-4059-965b-c157ebf7e846" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/f4b9dfdb-286e-480d-9adf-0ea62a709a55" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/67ff5ff6-14c6-4187-a586-572f6b030459" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/57288e45-d7b2-4265-88f8-619de9a20a65" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/3099885c-cec9-4b75-b8de-93b8fb1cb54c" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/82ea9802-fd76-4809-942a-b5f57069e782" />
