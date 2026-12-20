@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <tuple>
 #include <sstream>
 
 #include "formats/fsys.h"
@@ -416,10 +417,58 @@ std::string exportMax(const Model& m, const std::string& dir, const std::string&
     o.u32(2);
     o.str(m.name);
     o.str(gameName(m.game));
+    // Each material's base texture layer.
+    std::vector<const TexLayer*> baseLayer;
+    for (const Material& mt : m.materials) {
+        const TexLayer* b = nullptr;
+        for (const TexLayer& l : mt.layers)
+            if (l.image >= 0 && size_t(l.image) < m.images.size() && l.coordType == COORD_UV && l.colorOp != COP_NONE) { b = &l; break; }
+        baseLayer.push_back(b);
+    }
+    // Mirrored wrapping: 3ds Max's bitmap "Mirror" flag also doubles the tiling,
+    // so it shows a different part of the texture than the game does. Instead the
+    // texture is written twice as wide / tall (the image, then its mirror image)
+    // with plain tiling, and those meshes' UVs are halved along that axis. That is
+    // exactly GX mirrored repeat, also for UVs outside 0..1 (Palkia's body).
+    std::vector<Image> images = m.images;
+    std::vector<int> matImage(m.materials.size(), -1);
+    std::vector<Vec2> matUvScale(m.materials.size(), Vec2{1, 1});
+    std::vector<int> matWrapS(m.materials.size(), 1), matWrapT(m.materials.size(), 1);
+    std::map<std::tuple<int, bool, bool>, int> variants;
+    for (size_t i = 0; i < m.materials.size(); ++i) {
+        const TexLayer* b = baseLayer[i];
+        if (!b) continue;
+        matWrapS[i] = b->wrapS;
+        matWrapT[i] = b->wrapT;
+        matImage[i] = b->image;
+        bool ms = b->wrapS == 2, mt = b->wrapT == 2;
+        if (!ms && !mt) continue;
+        auto key = std::make_tuple(b->image, ms, mt);
+        auto it = variants.find(key);
+        if (it == variants.end()) {
+            const Image& src = m.images[size_t(b->image)];
+            Image d = src;
+            int w = src.width, h = src.height, W = ms ? w * 2 : w, H = mt ? h * 2 : h;
+            d.width = W;
+            d.height = H;
+            d.rgba.assign(size_t(W) * size_t(H) * 4, 0);
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x) {
+                    int sx = x < w ? x : 2 * w - 1 - x, sy = y < h ? y : 2 * h - 1 - y;
+                    std::memcpy(&d.rgba[(size_t(y) * size_t(W) + size_t(x)) * 4], &src.rgba[(size_t(sy) * size_t(w) + size_t(sx)) * 4], 4);
+                }
+            d.name = src.name + (ms && mt ? "_mirrorST" : ms ? "_mirrorS" : "_mirrorT");
+            it = variants.emplace(key, int(images.size())).first;
+            images.push_back(std::move(d));
+        }
+        matImage[i] = it->second;
+        if (ms) { matUvScale[i].x = 0.5f; matWrapS[i] = 1; }
+        if (mt) { matUvScale[i].y = 0.5f; matWrapT[i] = 1; }
+    }
     // images
-    o.u32(uint32_t(m.images.size()));
-    for (size_t i = 0; i < m.images.size(); ++i) {
-        const Image& im = m.images[i];
+    o.u32(uint32_t(images.size()));
+    for (size_t i = 0; i < images.size(); ++i) {
+        const Image& im = images[i];
         std::string file = safeName(base + "_" + std::to_string(i) + "_" + im.name) + ".png";
         auto png = encodePng(im.rgba, im.width, im.height);
         std::ofstream(fs::path(dir) / file, std::ios::binary).write(reinterpret_cast<const char*>(png.data()), std::streamsize(png.size()));
@@ -431,7 +480,8 @@ std::string exportMax(const Model& m, const std::string& dir, const std::string&
     }
     // materials
     o.u32(uint32_t(m.materials.size()));
-    for (const Material& mt : m.materials) {
+    for (size_t mi = 0; mi < m.materials.size(); ++mi) {
+        const Material& mt = m.materials[mi];
         o.str(mt.name);
         for (float v : {mt.diffuse.x, mt.diffuse.y, mt.diffuse.z, mt.diffuse.w}) o.f(v);
         for (float v : {mt.ambient.x, mt.ambient.y, mt.ambient.z}) o.f(v);
@@ -441,12 +491,9 @@ std::string exportMax(const Model& m, const std::string& dir, const std::string&
         o.u8(mt.xlu);
         o.u8(cutout);
         o.u8(mt.sdr.valid ? !mt.lighting : 0);
-        const TexLayer* base0 = nullptr;
-        for (const TexLayer& l : mt.layers)
-            if (l.image >= 0 && l.coordType == COORD_UV && l.colorOp != COP_NONE) { base0 = &l; break; }
-        o.i32(base0 ? base0->image : -1);
-        o.u8(uint8_t(base0 ? base0->wrapS : 1));
-        o.u8(uint8_t(base0 ? base0->wrapT : 1));
+        o.i32(matImage[mi]);
+        o.u8(uint8_t(matWrapS[mi]));
+        o.u8(uint8_t(matWrapT[mi]));
     }
     // bones (names made unique: 3ds Max skinning finds bones by name)
     std::map<std::string, int> used;
@@ -507,7 +554,8 @@ std::string exportMax(const Model& m, const std::string& dir, const std::string&
             }
         }
         o.u32(uint32_t(me.verts.size()));
-        for (const Vertex& vx : me.verts) { o.f(vx.uv[0].x); o.f(1.f - vx.uv[0].y); }
+        Vec2 us = me.material >= 0 && size_t(me.material) < matUvScale.size() ? matUvScale[size_t(me.material)] : Vec2{1, 1};
+        for (const Vertex& vx : me.verts) { o.f(vx.uv[0].x * us.x); o.f(1.f - vx.uv[0].y * us.y); }
         o.u8(me.hasColor);
         o.u32(me.hasColor ? uint32_t(me.verts.size()) : 0);
         if (me.hasColor)

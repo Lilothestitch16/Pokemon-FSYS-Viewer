@@ -412,7 +412,8 @@ What gets imported:
 | Skeleton | Max Bones in the bind (T) pose the meshes were modelled in, linked in their hierarchy, all under a `<model>_root` helper. With no animation chosen, you can use the rest pose instead. |
 | Meshes | Editable meshes with UVs and vertex colours. Vertices split only for UVs are welded, so smoothing runs across UV seams. Hidden parts (alternate meshes on hidden joints) are imported but hidden. |
 | Skinning | A Skin modifier with the game's weights (up to 4 per vertex), envelopes and rigid parts included. |
-| Materials | Standard materials: diffuse / ambient / specular colours, the base texture (PNG) with tiling and mirroring, and material alpha. XLU and cut-out materials get an opacity map from the texture alpha. Unlit PBR materials (Cresselia's wings) get full self-illumination. |
+| Bones | Max bones in the bind pose, yellow wireframe by default. A bone reaches its child only when the child lies along the bone's X axis; other bones (roots, control and effect bones) keep the short "Bone size" length. |
+| Materials | Standard materials: diffuse / ambient / specular colours, the base texture (PNG) with tiling and mirroring, and material alpha. Mirrored textures (Palkia's body) are written as a double-size PNG (the image plus its mirror image) with plain tiling and halved UVs, because Max's own Mirror flag also doubles the tiling and would show the wrong part of the texture. XLU and cut-out materials get an opacity map from the texture alpha. Unlit PBR materials (Cresselia's wings) get full self-illumination. |
 | Animation | One animation, or all of them back to back with a frame tag at the start of each. Every bone is keyed on every frame at the game's frame rate, with the frame rate set to match. |
 
 T-pose:
@@ -421,6 +422,8 @@ T-pose:
 - After an import, the **T-pose** and **Rest pose** buttons switch the skeleton between the two. When the bones are animated, they key the pose on the current frame instead, so the animation isn't shifted.
 
 Options: scale, bone display size, Skin modifier on or off (off links each mesh to its owner bone), bone hierarchy on or off, and whether hidden parts are imported.
+
+**Yellow wired bones** (on by default, remembered): the bones are drawn as yellow wireframe in every viewport mode, including Realistic, and are not rendered. They use a self-illuminated Standard material with Wire on (`fsysview_wire_bones`). Untick it for solid orange bones. After an import, the **Yellow wired bones** and **Shaded bones** buttons switch the last imported skeleton between the two (undoable).
 
 **Game normals** (on by default): sets the game's own vertex normals as explicit normals, so shading and hard edges look as they do in the game rather than as Max's smoothing groups would make them. They go through an Edit Normals modifier that is collapsed into the Editable Mesh, below the Skin modifier, so the normals deform with the skin. The `.fvm` file (version 2) stores them in the bind pose; `tools/fvm_check.py` confirms they match fsysview's OBJ export to within 1e-6.
 

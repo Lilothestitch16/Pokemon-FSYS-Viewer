@@ -2,7 +2,8 @@
     fsysview_import.ms  -  Pokemon Colosseum / XD: Gale of Darkness / Battle Revolution (.fsys) importer for 3ds Max
 
     Imports the models of a .fsys archive with:
-      - skeleton (bones in the bind / T-pose the meshes were modelled in)
+      - skeleton (bones in the bind / T-pose the meshes were modelled in), drawn as yellow
+        wireframe bones (or shaded bones)
       - meshes with UVs, vertex colours and Skin modifier weights
       - materials with their textures (PNG), tiling / mirroring, alpha and translucency (XLU)
       - skeletal animations (one, or all back to back with frame tags)
@@ -265,6 +266,49 @@
         m
     )
 
+    -- Bone look. Wired: yellow wireframe in every viewport mode (a Standard
+    -- material with Wire on, self-illuminated so lighting does not darken it),
+    -- not rendered, like the skeletons other game importers make. Shaded: the
+    -- default solid orange bones.
+    global fsysviewWireBoneMat
+    fn wireBoneMaterial =
+    (
+        if fsysviewWireBoneMat == undefined do
+        (
+            local m = StandardMaterial name:"fsysview_wire_bones"
+            m.wire = true
+            m.twoSided = true
+            m.diffuse = color 255 255 0
+            m.ambient = color 255 255 0
+            m.selfIllumAmount = 100
+            m.specularLevel = 0
+            fsysviewWireBoneMat = m
+        )
+        fsysviewWireBoneMat
+    )
+    fn setBoneStyle bones wired =
+    (
+        for b in bones where isValidNode b do
+        (
+            if wired then
+            (
+                b.wirecolor = color 255 255 0
+                b.material = wireBoneMaterial()
+                b.renderable = false
+                b.castShadows = false
+                b.receiveShadows = false
+            )
+            else
+            (
+                b.wirecolor = color 230 180 60
+                b.material = undefined
+                b.renderable = true
+                b.castShadows = true
+                b.receiveShadows = true
+            )
+        )
+    )
+
     fn makeBones mdl s boneSize link =
     (
         local bones = #()
@@ -280,15 +324,23 @@
             b.wirecolor = color 230 180 60
             append bones b
         )
-        -- length: distance to the first child (bind pose)
+        -- length: a Max bone is drawn along its own X axis, so it only reaches a
+        -- child that lies along that axis (bind pose). Bones whose children lie
+        -- elsewhere (roots, control and effect bones, joints oriented another way)
+        -- keep the short default length instead of sticking out across the scene.
         for i = 1 to nb do
         (
             local len = boneSize * 2
+            local m = mdl.bones[i].bind
+            local axis = normalize m.row1
+            local best = 1e9
             for j = 1 to nb where mdl.bones[j].parent == i - 1 do
             (
-                local d = distance (mdl.bones[i].bind.row4 * s) (mdl.bones[j].bind.row4 * s)
-                if d > 0.001 do (len = d; exit)
+                local dv = (mdl.bones[j].bind.row4 - m.row4) * s
+                local d = length dv
+                if d > 0.001 and (dot (normalize dv) axis) > 0.98 and d < best do best = d
             )
+            if best < 1e9 do len = best
             bones[i].length = len
         )
         if link do
@@ -438,7 +490,7 @@
 
     fn importModel mdl opts =
     (
-        -- opts: #(scale, boneSize, skin, link, hidden, animIndex (0 none, -1 all), restPose, gameNormals, tposeFrame)
+        -- opts: #(scale, boneSize, skin, link, hidden, animIndex (0 none, -1 all), restPose, gameNormals, tposeFrame, wiredBones)
         local s = opts[1]
         local prefix = ""
         undo off
@@ -450,6 +502,7 @@
             with redraw off
             (
                 bones = makeBones mdl s opts[2] opts[4]
+                setBoneStyle bones opts[10]
                 for i = 1 to mdl.meshes.count do
                 (
                     local me = mdl.meshes[i]
@@ -585,6 +638,7 @@
             checkbox chkNormals "Game normals (explicit, as in the game)" checked:true
             checkbox chkSkin "Skin modifier (weights)" checked:true
             checkbox chkLink "Link bones in a hierarchy" checked:true
+            checkbox chkWire "Yellow wired bones (wireframe, not rendered)" checked:true
             checkbox chkHidden "Import hidden parts (hidden in the scene)" checked:true
         )
         button btnImport "Import" width:300 height:30 enabled:false
@@ -593,6 +647,8 @@
             button btnTpose "T-pose" width:145 across:2 enabled:false
             button btnRest "Rest pose" width:145 enabled:false
             label lblPose "Animated bones get a key on the current frame" align:#left
+            button btnWire "Yellow wired bones" width:145 across:2 enabled:false
+            button btnShaded "Shaded bones" width:145 enabled:false
         )
         label lblNote "Converted files go to <archive>_fsysview next to the .fsys" align:#left
 
@@ -615,7 +671,10 @@
             local p = getINISetting iniFile "fsysview" "exe"
             if p == "" do p = scriptDir + "fsysview.exe"
             edtExe.text = p
+            local w = getINISetting iniFile "fsysview" "wiredBones"
+            if w != "" do chkWire.checked = (w == "1")
         )
+        on chkWire changed v do setINISetting iniFile "fsysview" "wiredBones" (if v then "1" else "0")
         on btnExe pressed do
         (
             local p = getOpenFileName caption:"Locate fsysview.exe" types:"fsysview.exe|fsysview.exe|Programs (*.exe)|*.exe"
@@ -653,12 +712,14 @@
             if loaded == undefined do return false
             local sel = ddlAnim.selection
             local ai = if sel <= 1 then 0 else if sel == 2 then -1 else sel - 2
-            local opts = #(spnScale.value, spnBone.value, chkSkin.checked, chkLink.checked, chkHidden.checked, ai, rdoPose.state == 2, chkNormals.checked, chkTposeKey.checked)
+            local opts = #(spnScale.value, spnBone.value, chkSkin.checked, chkLink.checked, chkHidden.checked, ai, rdoPose.state == 2, chkNormals.checked, chkTposeKey.checked, chkWire.checked)
             try
             (
                 lastImport = importModel loaded opts
                 btnTpose.enabled = true
                 btnRest.enabled = true
+                btnWire.enabled = true
+                btnShaded.enabled = true
             )
             catch
             (
@@ -679,6 +740,14 @@
         )
         on btnTpose pressed do poseButton #tpose
         on btnRest pressed do poseButton #rest
+        fn styleButton wired =
+        (
+            if lastImport == undefined do return false
+            undo "fsysview bone style" on (setBoneStyle lastImport[2] wired)
+            completeRedraw()
+        )
+        on btnWire pressed do styleButton true
+        on btnShaded pressed do styleButton false
     )
 
     createDialog FsysViewImport
