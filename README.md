@@ -587,3 +587,25 @@ Format knowledge cross-checked against:
 All three were checked against the actual game files.
 
 Third-party code: Dear ImGui (MIT), GLFW (zlib), glad (MIT/Apache-2.0), stb (public domain / MIT).
+
+## Previews
+
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/df5c7852-05f6-44a9-abba-63259cccd6c8" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/4f720d3f-d87a-42fa-942a-716a4ce79248" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/80197030-e703-4674-b58c-04caae0a6aa1" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/69074381-ace0-438a-8441-8d226cf09619" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/e406d469-f811-4895-8e5d-8f695670363f" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/6ddc3076-8cd8-45d5-a8d0-29a11d5720b3" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/ebb357a6-82ed-4574-8842-8c80e21d952d" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/56cba470-5f09-4767-a82a-76a46c82523f" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/a09c0425-ac47-4059-965b-c157ebf7e846" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/f4b9dfdb-286e-480d-9adf-0ea62a709a55" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/67ff5ff6-14c6-4187-a586-572f6b030459" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/57288e45-d7b2-4265-88f8-619de9a20a65" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/c5d82f5c-61d5-4269-897e-09fb06473704" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/1c18f280-97c9-4a9f-8350-cd5057d5d9ca" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/f4367b8b-b007-4caf-a670-a1ea64b9b9ad" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/c274145a-413c-4b81-a201-245e169e9232" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/3099885c-cec9-4b75-b8de-93b8fb1cb54c" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/82ea9802-fd76-4809-942a-b5f57069e782" />
+
