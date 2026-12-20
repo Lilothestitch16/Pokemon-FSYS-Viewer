@@ -33,4 +33,23 @@ bool readImage(const std::string& path, std::vector<uint8_t>& rgba, int& w, int&
     return true;
 }
 
+bool decodeImage(const uint8_t* data, size_t size, std::vector<uint8_t>& rgba, int& w, int& h) {
+    int n = 0;
+    if (size > size_t(1) << 30) return false;
+    unsigned char* p = stbi_load_from_memory(data, int(size), &w, &h, &n, 4);
+    if (!p) return false;
+    rgba.assign(p, p + size_t(w) * h * 4);
+    stbi_image_free(p);
+    return true;
+}
+
+bool inflateZlib(const uint8_t* data, size_t size, size_t expected, std::vector<uint8_t>& out) {
+    if (size > size_t(1) << 30 || expected > size_t(1) << 31) return false;
+    out.resize(expected);
+    int n = stbi_zlib_decode_buffer(reinterpret_cast<char*>(out.data()), int(expected), reinterpret_cast<const char*>(data), int(size));
+    if (n < 0) return false;
+    out.resize(size_t(n));
+    return true;
+}
+
 }  // namespace fv

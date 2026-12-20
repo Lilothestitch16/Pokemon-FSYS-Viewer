@@ -31,6 +31,7 @@ add_library(fsyscore STATIC
   src/edit/bone_edit.cpp
   src/edit/bone_edit_hsd.cpp
   src/edit/bone_edit_sdr.cpp
+  src/edit/replace_model.cpp
   src/scene/scene.cpp
   src/scene/document.cpp
   src/scene/tev.cpp
@@ -44,6 +45,13 @@ add_library(fsyscore STATIC
   src/scene/tpose_ref.cpp
   src/scene/tpose_refs_data.cpp
   src/util/xml.cpp
+  src/util/json.cpp
+  src/import/import.cpp
+  src/import/smd_import.cpp
+  src/import/dae_import.cpp
+  src/import/fbx_import.cpp
+  src/import/gltf_import.cpp
+  src/import/pmx_import.cpp
 )
 target_include_directories(fsyscore PUBLIC src ${TP}/stb)
 

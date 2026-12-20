@@ -134,16 +134,40 @@ std::vector<std::string> exportSmd(const Model& m, const std::string& path, cons
         }
     };
 
-    // ---- textures (written next to the SMD; material names are the game's)
-    fs::create_directories(dir / (fileSafe(stem) + "_textures"));
+    // material line of a mesh (the game's material name, no spaces)
+    auto smdMaterial = [&](int material) {
+        std::string mat = material >= 0 ? m.materials[size_t(material)].name : "";
+        mat = safe(mat, ("material_" + std::to_string(material)).c_str());
+        for (char& c : mat) if (c == ' ' || c == '/' || c == '\\') c = '_';
+        return mat;
+    };
+
+    // ---- textures: each material's base texture as <stem>_textures/<material>.png, the way SMD
+    // tools find a material's texture; images no material uses as its base under their own name
+    fs::path texDir = dir / (fileSafe(stem) + "_textures");
+    fs::create_directories(texDir);
     {
         std::set<std::string> used;
-        for (const Image& im : m.images) {
-            if (im.rgba.empty()) continue;
+        std::vector<bool> asBase(m.images.size(), false);
+        for (size_t i = 0; i < m.materials.size(); ++i) {
+            int img = -1;
+            for (const TexLayer& l : m.materials[i].layers)
+                if (l.image >= 0 && l.coordType == COORD_UV && l.colorOp != COP_NONE) { img = l.image; break; }
+            if (img < 0 || m.images[size_t(img)].rgba.empty()) continue;
+            std::string n = smdMaterial(int(i));
+            if (!used.insert(n).second) continue;
+            const Image& im = m.images[size_t(img)];
+            fs::path tp = texDir / (n + ".png");
+            if (writePng(tp.string(), im.rgba, im.width, im.height)) written.push_back(tp.string());
+            asBase[size_t(img)] = true;
+        }
+        for (size_t i = 0; i < m.images.size(); ++i) {
+            const Image& im = m.images[i];
+            if (asBase[i] || im.rgba.empty()) continue;
             std::string n = fileSafe(im.name), base = n;
             for (int k = 2; used.count(n); ++k) n = base + "_" + std::to_string(k);
             used.insert(n);
-            fs::path tp = dir / (fileSafe(stem) + "_textures") / (n + ".png");
+            fs::path tp = texDir / (n + ".png");
             if (writePng(tp.string(), im.rgba, im.width, im.height)) written.push_back(tp.string());
         }
     }
@@ -160,9 +184,7 @@ std::vector<std::string> exportSmd(const Model& m, const std::string& path, cons
         bool hidden = !me.visible || (me.ownerBone >= 0 && m.bones[size_t(me.ownerBone)].hidden);
         if ((hidden && !opt.hiddenMeshes) || me.indices.size() < 3) continue;
         skinMesh(m, me, bind, pos, nrm);
-        std::string mat = me.material >= 0 ? m.materials[size_t(me.material)].name : "";
-        mat = safe(mat, ("material_" + std::to_string(me.material)).c_str());
-        for (char& c : mat) if (c == ' ') c = '_';
+        std::string mat = smdMaterial(me.material);
         // per-vertex lines
         std::vector<std::string> lines(me.verts.size());
         for (size_t i = 0; i < me.verts.size(); ++i) {

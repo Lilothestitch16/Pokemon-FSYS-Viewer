@@ -80,6 +80,7 @@
     <ClCompile Include="..\src\edit\bone_edit.cpp" />
     <ClCompile Include="..\src\edit\bone_edit_hsd.cpp" />
     <ClCompile Include="..\src\edit\bone_edit_sdr.cpp" />
+    <ClCompile Include="..\src\edit\replace_model.cpp" />
     <ClCompile Include="..\src\scene\scene.cpp" />
     <ClCompile Include="..\src\scene\document.cpp" />
     <ClCompile Include="..\src\scene\tev.cpp" />
@@ -93,9 +94,17 @@
     <ClCompile Include="..\src\scene\tpose_ref.cpp" />
     <ClCompile Include="..\src\scene\tpose_refs_data.cpp" />
     <ClCompile Include="..\src\util\xml.cpp" />
+    <ClCompile Include="..\src\util\json.cpp" />
+    <ClCompile Include="..\src\import\import.cpp" />
+    <ClCompile Include="..\src\import\smd_import.cpp" />
+    <ClCompile Include="..\src\import\dae_import.cpp" />
+    <ClCompile Include="..\src\import\fbx_import.cpp" />
+    <ClCompile Include="..\src\import\gltf_import.cpp" />
+    <ClCompile Include="..\src\import\pmx_import.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\src\edit\bone_edit.h" />
+    <ClInclude Include="..\src\edit\replace_model.h" />
     <ClInclude Include="..\src\export\brres.h" />
     <ClInclude Include="..\src\export\collada.h" />
     <ClInclude Include="..\src\export\exporters.h" />
@@ -109,12 +118,14 @@
     <ClInclude Include="..\src\formats\hsd.h" />
     <ClInclude Include="..\src\formats\pkx.h" />
     <ClInclude Include="..\src\formats\sdr.h" />
+    <ClInclude Include="..\src\import\import.h" />
     <ClInclude Include="..\src\scene\document.h" />
     <ClInclude Include="..\src\scene\scene.h" />
     <ClInclude Include="..\src\scene\tev.h" />
     <ClInclude Include="..\src\scene\tpose_ref.h" />
     <ClInclude Include="..\src\util\binary.h" />
     <ClInclude Include="..\src\util\image_io.h" />
+    <ClInclude Include="..\src\util\json.h" />
     <ClInclude Include="..\src\util\lzss.h" />
     <ClInclude Include="..\src\util\vmath.h" />
     <ClInclude Include="..\src\util\xml.h" />

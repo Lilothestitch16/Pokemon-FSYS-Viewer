@@ -300,6 +300,41 @@ MME loads it automatically when it has the model's name and sits next to it. It 
 
 Checked with `tools/pmx_check.py`, which parses every section to the last byte and checks indices, weights, face counts, parents and morphs. Its positions match the OBJ export (mirrored) to within 0.00008 units, and the Battle Revolution triangles are 100% clockwise-front. Every generated `.fx` (94 per-material files across the samples, and the whole-model files of the fifteen models) compiles in `tools/fx_check.py`, which uses glslang's HLSL front end after stripping the effect-framework syntax. No Windows or Direct3D compiler was available to run fxc, and the files have not been loaded in MikuMikuDance itself.
 
+## Importing models (SMD, DAE, FBX, glTF, GLB, PMX)
+
+**File > Open** (or the command line, or drag and drop) also opens `.smd`, `.dae`, `.fbx`, `.gltf`, `.glb` and `.pmx` files. The model opens like a game model: skeleton, skinned meshes, materials, textures and animations, and every exporter works on it, so fsysview also converts between these formats (`fsysview fbx model.glb out.fbx`). An imported file cannot be saved over itself; to put it in the game, see the next section.
+
+| Format | Read |
+|---|---|
+| SMD | reference SMD (nodes, time-0 skeleton, triangles); animation SMDs named `<stem>_<anim>.smd` next to it load as animations; textures from `<stem>_textures/<material>.png` or `<material>.png`; Z-up converted to Y-up |
+| DAE | joints, skin controllers (bind shape matrix, inverse binds), triangles / polylist / polygons / tristrips / trifans, normals, UV sets, colours, profile_COMMON materials and their textures, matrix or TRS animation channels; `up_axis` honoured |
+| FBX | binary (6.x / 7.x, compressed arrays) and ASCII; full FBX transform (pivots, pre/post rotation, rotation order, geometric transforms), clusters, blend shapes, layer elements, materials, embedded or external textures, every animation stack; axes from GlobalSettings |
+| glTF / GLB | buffers, data URIs, sparse and normalised accessors, skins, morph targets (names from `extras.targetNames`), PBR base colour, unlit, alpha modes, every animation (STEP, LINEAR, CUBICSPLINE) |
+| PMX | 2.0 / 2.1: bones, BDEF1/2/4 weights (SDEF and QDEF as linear), materials and textures, vertex morphs; mirrored back to the game's handedness |
+
+**File > Add animations from a file...** adds the animations of another file (SMD, DAE, FBX, glTF, GLB) to an imported model, matched by bone name.
+
+Checked by exporting every sample model and importing it again: T-pose geometry matches within 0.00015 units in all six formats, and animations (frame 7 of each tested clip) within 0.00015 in SMD, DAE, FBX, glTF and GLB. Exceptions: SMD has no bone scale, so models that animate scale differ there (see the SMD export section), and PMX files carry no animations. Files written by assimp and Blender, and the third-party DAEs used for the T-pose references, also import.
+
+## Replacing a game model with an imported one
+
+Open the game archive (`.fsys`, `.pkx`, `.dat`, `.sdr`), select the model, then **File > Replace model with an imported file...** and pick an SMD, DAE, FBX, glTF, GLB or PMX. **Ctrl+Z** undoes it; **Save** writes the archive. On the command line:
+
+```
+fsysview replace <game file> <model> <out file> [--entry N] [--no-textures] [--this-entry-only]
+```
+
+How it works:
+- **Skeleton:** the game skeleton is kept, so the game's animations still play. Imported bones are matched to game bones by name (Blender's `.001` suffixes are ignored); an unmatched bone's weights go to its nearest matched ancestor. Vertices are moved by the difference between where a game joint and its imported counterpart sit, so a model built around a slightly different skeleton still lines up with the game's joints.
+- **Materials:** each imported mesh keeps the game material with the same name; otherwise the one its game part used (meshes named `<node> part N`, as fsysview exports them, go back to the same place), otherwise the model's main material. The game's shaders are not changed.
+- **Textures** (unless `--no-textures` / the option is off): a base texture whose pixels changed in the imported file is re-encoded into the game texture with the same name, in the game's format and size.
+- **Shiny model:** in Battle Revolution archives the shiny model has the same skeleton; it gets the new geometry too, with its own textures (`--this-entry-only` / the option in **File > Replace options** turns this off).
+- **Battle Revolution (SDR):** new vertex, weight, UV and face buffers are appended to the model; the vertex layout of each mesh node (including normal/binormal/tangent layouts, whose tangents are computed from the UVs) is kept.
+- **Colosseum / XD (HSD):** the old geometry is detached and new display lists are built with up to 10 weight envelopes per shape, one shape group per material, on the joint that owned the most skinned geometry.
+- **Check:** after the replacement the archive is parsed again and the new T-pose is compared with the converted vertices; the status bar and the CLI print the largest difference (within 0.00002 units on every sample).
+
+Limits: vertex colours are not written into SDR models; HSD geometry is all attached to one joint (the game skins it as before, but per-joint visibility of the old parts is lost); a model with many more vertices than the original makes the archive larger, and the game's memory budget for a Pokémon model is unknown.
+
 ## Bone editing (add, duplicate, rename, remove)
 
 Right-click a bone in the scene tree, or use the buttons in the bone inspector (also **Edit → Selected bone**):
@@ -444,6 +479,9 @@ fsysview dae <file> out.dae [--anim N] [--all-anims] [--scale S] [--rest-pose]
                                                COLLADA: skeleton, skinned meshes, normals, UV layers, colours, materials, animations
 fsysview pmx <file> out.pmx [--scale S] [--rest-pose] [--no-fx] [--no-hidden] [--fx-per-material]
                                                MikuMikuDance PMX 2.0 + MikuMikuEffect .fx shaders + .emd effect map
+fsysview replace <game file> <model> <out file> [--entry N] [--no-textures] [--this-entry-only]
+                                               replace a game model with an SMD / DAE / FBX / glTF / GLB / PMX file
+  <file> may also be an .smd / .dae / .fbx / .gltf / .glb / .pmx model: info, render and every exporter work on it
 fsysview tpose-check <file> reference.dae [-v] compare the T-pose skeleton with a COLLADA skeleton
   (any command) --tpose-ref ref.dae | --no-tpose-refs   T-pose reference skeleton for controller bones
 fsysview replace-texture <file> <entry> <tex#> new.png out.fsys [--keep-palette]
@@ -480,6 +518,7 @@ How the editor is laid out:
 - **Scene panel (left):** archive entries (for PBR: normal and shiny), container data, the bone hierarchy, meshes with visibility toggles, materials, textures and animations.
 - **Inspector (right):** edits whatever is selected. Every field writes into the file; hover a field for notes on its bits and values.
 - **Unsaved changes:** shown in the menu bar and with `*` on the entry.
+- **Panel sizes:** drag the edge between the viewport and the Scene panel, the Inspector or the timeline/status area to resize it. Double-click an edge to put that panel back to its default size; **View > Reset panel sizes** resets all three. The sizes are kept in `imgui.ini` for the next run.
 
 ## How editing works
 
@@ -503,9 +542,11 @@ Every editable value remembers its byte offset inside the decompressed entry. An
 ## Layout
 
 ```
-src/util      binary I/O, LZSS, math, PNG I/O, small XML reader
+src/util      binary I/O, LZSS, math, PNG I/O, small XML and JSON readers
 src/formats   fsys, gxtexture, hsd (Colosseum/XD), pkx, sdr (PBR), datfile (editable HSD .dat)
-src/edit      bone editing: bone_edit (API, PKX splice), bone_edit_hsd, bone_edit_sdr
+src/edit      bone editing: bone_edit (API, PKX splice), bone_edit_hsd, bone_edit_sdr;
+              replace_model = replace a game model with an imported one
+src/import    importers: smd, dae, fbx (binary + ASCII), gltf (.gltf / .glb), pmx; import.cpp builds the model
 src/scene     unified model, pose evaluation, skinning, Document (editing),
               tev.cpp = shader decompiler (TEV programs -> listing / GLSL / MME HLSL),
               tpose_ref = reference T-pose skeletons (tpose_refs_data.cpp: the nine built-in ones)

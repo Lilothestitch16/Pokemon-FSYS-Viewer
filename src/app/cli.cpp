@@ -14,6 +14,8 @@
 #include "export/fbx.h"
 #include "export/gltf.h"
 #include "export/smd.h"
+#include "edit/replace_model.h"
+#include "import/import.h"
 #include "export/mmd.h"
 #include "export/exporters.h"
 #include "formats/gxtexture.h"
@@ -54,6 +56,12 @@ static void usage() {
         "                                          Valve SMD: reference SMD (skeleton + skinned triangles with\n"
         "                                          normals, UVs, weights) and <out>_<animation>.smd per animation;\n"
         "                                          Z-up like Source (--y-up keeps the game's axes)\n"
+        "  fsysview replace <game file> <model.smd|.dae|.fbx|.gltf|.glb|.pmx> <out file> [--entry N]\n"
+        "                  [--no-textures] [--this-entry-only]\n"
+        "                                          replace the game model's geometry with an imported model\n"
+        "                                          (bones matched by name; materials by name; changed base\n"
+        "                                          textures re-encoded) and save the archive as <out file>\n"
+        "  (open)  every command that reads a model also reads .smd .dae .fbx .gltf .glb .pmx files\n"
         "  fsysview fbx <file> <out.fbx> [--entry N] [--anim N | --no-anims] [--scale S] [--rest-pose]\n"
         "                  [--no-embed] [--no-hidden]\n"
         "                                          binary FBX 7.4: skeleton, skinned meshes (normals, every UV\n"
@@ -304,6 +312,28 @@ int runCli(const std::vector<std::string>& a) {
             }
             std::printf("bound bones   : %d, worst %.5f\nunbound bones : %d, worst %.5f\nnot in the reference: %d\n", nB, worstB, nU,
                         worstU, missing);
+            return 0;
+        }
+        if (cmd == "replace") {
+            // replace <game file> <model file> <out file>
+            need(4);
+            auto d = Document::open(a[1]);
+            int e = pickEntry(*d, entry);
+            if (e < 0 || !d->models[size_t(e)].model) throw FormatError("no model entry");
+            std::vector<std::string> notes;
+            auto imp = importModel(a[2], &notes);
+            for (auto& n : notes) std::printf("  import: %s\n", n.c_str());
+            ReplaceOptions o;
+            o.textures = !has("--no-textures");
+            o.alsoMatching = !has("--this-entry-only");
+            ReplaceReport r = replaceModel(*d, e, *imp, o);
+            d->save(a[3]);
+            std::printf("replaced entry");
+            for (int x : r.entries) std::printf(" %d", x);
+            std::printf(": %d meshes, %zu vertices, %zu triangles, %d textures re-encoded; T-pose re-read within %.6f\n", r.meshes,
+                        r.vertices, r.triangles, r.texturesReplaced, double(r.maxError));
+            for (auto& n : r.notes) std::printf("  %s\n", n.c_str());
+            std::printf("wrote %s\n", a[3].c_str());
             return 0;
         }
         if (cmd == "max") {  // interchange files for fsysview_import.ms (3ds Max)

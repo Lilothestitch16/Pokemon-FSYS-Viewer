@@ -15,6 +15,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <sstream>
@@ -27,10 +28,13 @@
 #include "export/fbx.h"
 #include "export/gltf.h"
 #include "export/smd.h"
+#include "edit/replace_model.h"
+#include "import/import.h"
 #include "export/mmd.h"
 #include "export/exporters.h"
 #include "formats/gxtexture.h"
 #include "imgui.h"
+#include "imgui_internal.h"  // settings handler: panel sizes are kept in imgui.ini
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
 #include "render/renderer.h"
@@ -108,7 +112,7 @@ struct FileDialog {
         static const std::pair<const char*, const char*> known[] = {
             {".fsys", "FSYS archives"}, {".pkx", "PKX models"}, {".dat", "HSD DAT models"}, {".sdr", "SDR models (Battle Revolution)"},
             {".bin", "Raw entries"}, {".glb", "glTF binary"}, {".gltf", "glTF"}, {".obj", "Wavefront OBJ"}, {".brres", "Brawl BRRES"},
-            {".dae", "COLLADA"}, {".fbx", "FBX"}, {".smd", "Valve SMD"}, {".pmx", "MikuMikuDance PMX"}, {".png", "PNG images"}, {".tga", "TGA images"},
+            {".dae", "COLLADA"}, {".fbx", "FBX"}, {".smd", "Valve SMD"}, {".pmx", "MikuMikuDance PMX"}, {".pmx", "MikuMikuDance PMX"}, {".png", "PNG images"}, {".tga", "TGA images"},
             {".bmp", "BMP images"}, {".jpg", "JPEG images"}, {".jpeg", "JPEG images"}};
         for (auto& k : known) if (ext == k.first) return k.second;
         return nullptr;
@@ -204,7 +208,7 @@ struct FileDialog {
     }
 };
 
-enum DialogPurpose { DP_OPEN = 1, DP_SAVEAS, DP_GLTF, DP_OBJ, DP_TEXDIR, DP_IMPORT_TEX, DP_EXPORT_TEX, DP_EXPORT_RAW, DP_IMPORT_RAW, DP_BRRES, DP_DAE, DP_PMX, DP_TPOSE_REF, DP_FBX, DP_GLTF_TEXT, DP_SMD };
+enum DialogPurpose { DP_OPEN = 1, DP_SAVEAS, DP_GLTF, DP_OBJ, DP_TEXDIR, DP_IMPORT_TEX, DP_EXPORT_TEX, DP_EXPORT_RAW, DP_IMPORT_RAW, DP_BRRES, DP_DAE, DP_PMX, DP_TPOSE_REF, DP_FBX, DP_GLTF_TEXT, DP_SMD, DP_REPLACE, DP_IMPORT_ANIMS };
 
 struct App {
     GLFWwindow* win = nullptr;
@@ -221,6 +225,7 @@ struct App {
     int fbxAnims = 0;  // 0 all, 1 current, 2 none
     bool fbxEmbed = true;
     bool glbHidden = true, gltfEmbed = false, smdZUp = true;
+    bool replaceTextures = true, replaceMatching = true;
     int smdMaxWeights = 4;
     // export file name: PBR entries are called entry_N, their root bone has the Pokemon's name
     std::string exportName() {
@@ -286,7 +291,13 @@ struct App {
                 if (doc->models[i].model) { entry = int(i); break; }
             undo.clear(); redo.clear();
             selectEntry(entry, true);
-            setStatus("Opened " + path + " (" + gameName(doc->game) + ")");
+            if (doc->imported) {
+                std::string msg = "Opened " + path + " (" + (model() ? model()->container : std::string("model")) + ")";
+                for (auto& n : doc->importNotes) msg += "; " + n;
+                setStatus(msg + ". View and export it, or open a game archive and use File > Replace model.");
+            } else {
+                setStatus("Opened " + path + " (" + gameName(doc->game) + ")");
+            }
             glfwSetWindowTitle(win, ("fsysview - " + fs::path(path).filename().string()).c_str());
         } catch (const std::exception& e) {
             setStatus(std::string("Open failed: ") + e.what());
@@ -587,11 +598,24 @@ struct App {
     void menu() {
         if (!ImGui::BeginMainMenuBar()) return;
         if (ImGui::BeginMenu("File")) {
-            if (ImGui::MenuItem("Open...", "Ctrl+O")) dlg.show("Open FSYS / PKX / DAT / SDR", false, DP_OPEN, doc ? fs::path(doc->path).parent_path().string() : "", "", ".fsys .pkx .dat .sdr .bin <none>");
-            bool has = doc != nullptr;
+            if (ImGui::MenuItem("Open...", "Ctrl+O")) dlg.show("Open FSYS / PKX / DAT / SDR or a model (SMD, DAE, FBX, glTF, GLB, PMX)", false, DP_OPEN, doc ? fs::path(doc->path).parent_path().string() : "", "", ".fsys .pkx .dat .sdr .bin .smd .dae .fbx .gltf .glb .pmx <none>");
+            bool has = doc != nullptr && !doc->imported;
             if (ImGui::MenuItem("Save", "Ctrl+S", false, has)) saveTo(doc->path);
             if (ImGui::MenuItem("Save as...", nullptr, false, has))
                 dlg.show("Save archive as", true, DP_SAVEAS, fs::path(doc->path).parent_path().string(), fs::path(doc->path).filename().string(), "");
+            ImGui::Separator();
+            bool gameModel = has && model() != nullptr;
+            if (ImGui::MenuItem("Replace model with an imported file (SMD, DAE, FBX, glTF, GLB, PMX)...", nullptr, false, gameModel))
+                dlg.show("Replace the game model with", false, DP_REPLACE, fs::path(doc->path).parent_path().string(), "", ".smd .dae .fbx .gltf .glb .pmx");
+            if (ImGui::BeginMenu("Replace options", gameModel)) {
+                ImGui::PushItemFlag(ImGuiItemFlags_AutoClosePopups, false);
+                ImGui::MenuItem("Re-encode changed base textures", nullptr, &replaceTextures);
+                ImGui::MenuItem("Also replace models with the same skeleton (shiny)", nullptr, &replaceMatching);
+                ImGui::PopItemFlag();
+                ImGui::EndMenu();
+            }
+            if (ImGui::MenuItem("Add animations from a file...", nullptr, false, doc && doc->imported && model()))
+                dlg.show("Add animations (SMD, DAE, FBX, glTF, GLB)", false, DP_IMPORT_ANIMS, fs::path(doc->path).parent_path().string(), "", ".smd .dae .fbx .gltf .glb");
             ImGui::Separator();
             bool hm = model() != nullptr;
             if (ImGui::MenuItem("Export glTF (.gltf)...", nullptr, false, hm))
@@ -691,6 +715,7 @@ struct App {
         }
         if (ImGui::BeginMenu("View")) {
             ImGui::MenuItem("Use the system file dialog", nullptr, &dlg.useNative);
+            if (ImGui::MenuItem("Reset panel sizes")) { resetPanels(); ImGui::MarkIniSettingsDirty(); }
             ImGui::Separator();
             ImGui::MenuItem("Textures", "T", &vs.textures);
             ImGui::MenuItem("Lighting", "L", &vs.lighting);
@@ -851,9 +876,15 @@ struct App {
         ImGui::Text("Entry %d: %s", entry, e.name.c_str());
         ImGui::Text("id 0x%04X  type 0x%02X (%s)", e.id, e.type, fsysTypeName(e.type, doc->game));
         ImGui::Text("%zu bytes %s", e.data.size(), e.compressed ? "(LZSS compressed in archive)" : "");
-        if (ImGui::Button("Export raw entry...")) dlg.show("Export decompressed entry", true, DP_EXPORT_RAW, fs::path(doc->path).parent_path().string(), e.name + ".bin", "");
-        ImGui::SameLine();
-        if (ImGui::Button("Replace raw entry...")) dlg.show("Replace entry with file", false, DP_IMPORT_RAW, fs::path(doc->path).parent_path().string(), "", "");
+        if (doc->imported) {
+            ImGui::TextWrapped("Imported %s. View it and export it from the File menu; to put it in the game, open the game's archive and use File > Replace model.",
+                               m ? m->container.c_str() : "model");
+            for (auto& n : doc->importNotes) ImGui::BulletText("%s", n.c_str());
+        } else {
+            if (ImGui::Button("Export raw entry...")) dlg.show("Export decompressed entry", true, DP_EXPORT_RAW, fs::path(doc->path).parent_path().string(), e.name + ".bin", "");
+            ImGui::SameLine();
+            if (ImGui::Button("Replace raw entry...")) dlg.show("Replace entry with file", false, DP_IMPORT_RAW, fs::path(doc->path).parent_path().string(), "", "");
+        }
         if (!doc->models[entry].error.empty()) ImGui::TextColored(ImVec4(1, .4f, .4f, 1), "Parse error: %s", doc->models[entry].error.c_str());
         if (!m) return;
         ImGui::Separator();
@@ -1097,7 +1128,7 @@ struct App {
         ImGui::Text("Data @0x%zX (%zu bytes)", im.dataOffset, im.dataCapacity);
         if (ImGui::Button("Export PNG...")) dlg.show("Export texture", true, DP_EXPORT_TEX, fs::path(doc->path).parent_path().string(), im.name + ".png", ".png");
         ImGui::SameLine();
-        if (ImGui::Button("Replace from image...")) dlg.show("Replace texture (PNG/TGA/BMP/JPG)", false, DP_IMPORT_TEX, fs::path(doc->path).parent_path().string(), "", ".png .tga .bmp .jpg .jpeg");
+        if (!doc->imported && ImGui::Button("Replace from image...")) dlg.show("Replace texture (PNG/TGA/BMP/JPG)", false, DP_IMPORT_TEX, fs::path(doc->path).parent_path().string(), "", ".png .tga .bmp .jpg .jpeg");
         if (gx::isPaletted(im.format)) ImGui::Checkbox("Keep existing palette on replace", &keepPalette);
         ImGui::SliderFloat("Zoom", &texZoom, 0.25f, 8.f, "%.2fx", ImGuiSliderFlags_Logarithmic);
         // users of this texture
@@ -1329,6 +1360,42 @@ struct App {
                     setStatus("Exported " + p + " (" + std::to_string(files.size()) + " files)");
                     break;
                 }
+                case DP_REPLACE: {
+                    std::string modelPath = p;
+                    queue([this, modelPath] {
+                        if (!doc || entry < 0) return;
+                        std::vector<std::string> notes;
+                        auto imp = importModel(modelPath, &notes);
+                        std::vector<int> also = replaceMatching ? doc->matchingSkeletons(entry) : std::vector<int>();
+                        pushUndo(also);
+                        try {
+                            ReplaceOptions o;
+                            o.textures = replaceTextures;
+                            o.alsoMatching = replaceMatching;
+                            ReplaceReport r = replaceModel(*doc, entry, *imp, o);
+                            char buf[512];
+                            std::snprintf(buf, sizeof buf, "Replaced the model with %s: %d meshes, %zu vertices, %zu triangles, %d textures re-encoded (checked to %.4f units)%s",
+                                          fs::path(modelPath).filename().string().c_str(), r.meshes, r.vertices, r.triangles, r.texturesReplaced,
+                                          double(r.maxError), r.entries.size() > 1 ? ", shiny model too" : "");
+                            std::string msg = buf;
+                            for (auto& n : r.notes) msg += "; " + n;
+                            setStatus(msg + ". Save to write the archive.");
+                        } catch (...) {
+                            undo.pop_back();
+                            throw;
+                        }
+                    }, true);
+                    break;
+                }
+                case DP_IMPORT_ANIMS: {
+                    if (!m) break;
+                    std::vector<std::string> notes;
+                    int n = importAnimations(*m, p, &notes);
+                    R.setModel(m);
+                    setStatus("Added " + std::to_string(n) + " animation(s) from " + fs::path(p).filename().string() +
+                              (n ? "" : " (no bones with matching names)"));
+                    break;
+                }
                 case DP_SMD: {
                     SmdOptions o;
                     o.tpose = tposeOn;
@@ -1421,8 +1488,8 @@ struct App {
         ImGuiIO& io = ImGui::GetIO();
         if (io.WantTextInput) return;
         bool ctrl = io.KeyCtrl || io.KeySuper;
-        if (ctrl && ImGui::IsKeyPressed(ImGuiKey_O)) dlg.show("Open FSYS / PKX / DAT / SDR", false, DP_OPEN, doc ? fs::path(doc->path).parent_path().string() : "", "", ".fsys .pkx .dat .sdr .bin <none>");
-        if (ctrl && ImGui::IsKeyPressed(ImGuiKey_S) && doc) saveTo(doc->path);
+        if (ctrl && ImGui::IsKeyPressed(ImGuiKey_O)) dlg.show("Open FSYS / PKX / DAT / SDR or a model (SMD, DAE, FBX, glTF, GLB, PMX)", false, DP_OPEN, doc ? fs::path(doc->path).parent_path().string() : "", "", ".fsys .pkx .dat .sdr .bin .smd .dae .fbx .gltf .glb .pmx <none>");
+        if (ctrl && ImGui::IsKeyPressed(ImGuiKey_S) && doc && !doc->imported) saveTo(doc->path);
         if (ctrl && ImGui::IsKeyPressed(ImGuiKey_Z)) queue([this] { doUndo(false); }, true);
         if (ctrl && ImGui::IsKeyPressed(ImGuiKey_Y)) queue([this] { doUndo(true); }, true);
         if (ctrl) return;
@@ -1447,9 +1514,66 @@ struct App {
         if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) { frame = std::max(0.f, std::floor(frame) - 1); playing = false; }
     }
 
+    // ---- movable panel edges (Scene | viewport | Inspector, timeline/status below)
+    static constexpr float kLeftW = 300, kRightW = 400, kBottomH = 96, kGrip = 6;
+    float leftW = kLeftW, rightW = kRightW, bottomH = kBottomH;
+    int splitDrag = -1;  // 0 left edge, 1 right edge, 2 timeline top edge
+    float splitGrab = 0;
+    void clampPanels(float ww, float wh, float menuH) {
+        const float minSide = 120, minView = 160, minBottom = 48;
+        leftW = std::clamp(leftW, minSide, std::max(minSide, ww - rightW - minView));
+        rightW = std::clamp(rightW, minSide, std::max(minSide, ww - leftW - minView));
+        leftW = std::clamp(leftW, minSide, std::max(minSide, ww - rightW - minView));
+        bottomH = std::clamp(bottomH, minBottom, std::max(minBottom, wh - menuH - minView));
+    }
+    void resetPanels() { leftW = kLeftW; rightW = kRightW; bottomH = kBottomH; }
+    // Drag handles sit just inside the viewport, along each panel's edge. Called
+    // before the panels are laid out, so a drag moves them in the same frame.
+    void splitters(float ww, float wh, float menuH) {
+        ImGuiIO& io = ImGui::GetIO();
+        ImVec2 mp = io.MousePos;
+        float top = wh - bottomH, midL = leftW, midR = ww - rightW;
+        auto in = [&](float x0, float y0, float x1, float y1) { return mp.x >= x0 && mp.x < x1 && mp.y >= y0 && mp.y < y1; };
+        int hover = -1;
+        if (!io.WantCaptureMouse && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+            if (in(midL, menuH, midL + kGrip, wh)) hover = 0;
+            else if (in(midR - kGrip, menuH, midR, wh)) hover = 1;
+            else if (in(midL, top - kGrip, midR, top)) hover = 2;
+        }
+        if (splitDrag < 0 && hover >= 0 && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                if (hover == 0) leftW = kLeftW; else if (hover == 1) rightW = kRightW; else bottomH = kBottomH;
+                ImGui::MarkIniSettingsDirty();
+            } else {
+                splitDrag = hover;
+                splitGrab = hover == 0 ? mp.x - leftW : hover == 1 ? (ww - rightW) - mp.x : mp.y - top;
+            }
+        }
+        if (splitDrag >= 0) {
+            if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                splitDrag = -1;
+                ImGui::MarkIniSettingsDirty();
+            } else if (splitDrag == 0) leftW = mp.x - splitGrab;
+            else if (splitDrag == 1) rightW = ww - (mp.x + splitGrab);
+            else bottomH = wh - (mp.y - splitGrab);
+        }
+        clampPanels(ww, wh, menuH);
+        int show = splitDrag >= 0 ? splitDrag : hover;
+        if (show >= 0) {
+            ImGui::SetMouseCursor(show == 2 ? ImGuiMouseCursor_ResizeNS : ImGuiMouseCursor_ResizeEW);
+            ImDrawList* dl = ImGui::GetForegroundDrawList();
+            ImU32 c = ImGui::GetColorU32(splitDrag >= 0 ? ImGuiCol_SeparatorActive : ImGuiCol_SeparatorHovered);
+            top = wh - bottomH; midL = leftW; midR = ww - rightW;
+            if (show == 0) dl->AddRectFilled(ImVec2(midL, menuH), ImVec2(midL + 2, wh), c);
+            else if (show == 1) dl->AddRectFilled(ImVec2(midR - 2, menuH), ImVec2(midR, wh), c);
+            else dl->AddRectFilled(ImVec2(midL, top - 2), ImVec2(midR, top), c);
+        }
+    }
+    bool splitterBusy() const { return splitDrag >= 0; }
+
     void mouse() {
         ImGuiIO& io = ImGui::GetIO();
-        if (io.WantCaptureMouse) return;
+        if (io.WantCaptureMouse || splitterBusy()) return;
         ImVec2 mp = io.MousePos;
         bool inside = mp.x >= vpX && mp.x < vpX + vpW && mp.y >= vpY && mp.y < vpY + vpH;
         if (ImGui::IsMouseDragging(ImGuiMouseButton_Left) && inside) {
@@ -1515,6 +1639,28 @@ int runGui(const std::string& initialFile) {
     ImGui::StyleColorsDark();
     ImGuiStyle& st = ImGui::GetStyle();
     st.WindowRounding = 0; st.FrameRounding = 3; st.GrabRounding = 3;
+    {
+        // Remember the panel sizes between runs, in imgui.ini under [fsysview][Layout].
+        ImGuiSettingsHandler h;
+        h.TypeName = "fsysview";
+        h.TypeHash = ImHashStr("fsysview");
+        h.UserData = &app;
+        h.ReadOpenFn = [](ImGuiContext*, ImGuiSettingsHandler*, const char* name) -> void* {
+            return std::strcmp(name, "Layout") == 0 ? (void*)1 : nullptr;
+        };
+        h.ReadLineFn = [](ImGuiContext*, ImGuiSettingsHandler* hh, void*, const char* line) {
+            App* a = static_cast<App*>(hh->UserData);
+            float v;
+            if (std::sscanf(line, "Left=%f", &v) == 1) a->leftW = v;
+            else if (std::sscanf(line, "Right=%f", &v) == 1) a->rightW = v;
+            else if (std::sscanf(line, "Bottom=%f", &v) == 1) a->bottomH = v;
+        };
+        h.WriteAllFn = [](ImGuiContext*, ImGuiSettingsHandler* hh, ImGuiTextBuffer* buf) {
+            const App* a = static_cast<const App*>(hh->UserData);
+            buf->appendf("[fsysview][Layout]\nLeft=%.0f\nRight=%.0f\nBottom=%.0f\n\n", a->leftW, a->rightW, a->bottomH);
+        };
+        ImGui::AddSettingsHandler(&h);
+    }
     ImGui_ImplGlfw_InitForOpenGL(app.win, true);
     ImGui_ImplOpenGL3_Init("#version 330");
     app.R.init();
@@ -1537,7 +1683,8 @@ int runGui(const std::string& initialFile) {
         glfwGetFramebufferSize(app.win, &fbw, &fbh);
         glfwGetWindowSize(app.win, &ww, &wh);
         float menuH = ImGui::GetFrameHeight();
-        float leftW = 300, rightW = 400, bottomH = 96;
+        app.splitters(float(ww), float(wh), menuH);
+        float leftW = app.leftW, rightW = app.rightW, bottomH = app.bottomH;
         app.menu();
         app.scenePanel(0, menuH, leftW, float(wh) - menuH);
         app.inspector(float(ww) - rightW, menuH, rightW, float(wh) - menuH);

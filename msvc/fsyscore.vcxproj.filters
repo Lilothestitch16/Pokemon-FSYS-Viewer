@@ -39,6 +39,9 @@
     <ClCompile Include="..\src\edit\bone_edit_sdr.cpp">
       <Filter></Filter>
     </ClCompile>
+    <ClCompile Include="..\src\edit\replace_model.cpp">
+      <Filter></Filter>
+    </ClCompile>
     <ClCompile Include="..\src\scene\scene.cpp">
       <Filter></Filter>
     </ClCompile>
@@ -78,7 +81,31 @@
     <ClCompile Include="..\src\util\xml.cpp">
       <Filter></Filter>
     </ClCompile>
+    <ClCompile Include="..\src\util\json.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\import\import.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\import\smd_import.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\import\dae_import.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\import\fbx_import.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\import\gltf_import.cpp">
+      <Filter></Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\import\pmx_import.cpp">
+      <Filter></Filter>
+    </ClCompile>
     <ClInclude Include="..\src\edit\bone_edit.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\edit\replace_model.h">
       <Filter></Filter>
     </ClInclude>
     <ClInclude Include="..\src\export\brres.h">
@@ -120,6 +147,9 @@
     <ClInclude Include="..\src\formats\sdr.h">
       <Filter></Filter>
     </ClInclude>
+    <ClInclude Include="..\src\import\import.h">
+      <Filter></Filter>
+    </ClInclude>
     <ClInclude Include="..\src\scene\document.h">
       <Filter></Filter>
     </ClInclude>
@@ -136,6 +166,9 @@
       <Filter></Filter>
     </ClInclude>
     <ClInclude Include="..\src\util\image_io.h">
+      <Filter></Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\util\json.h">
       <Filter></Filter>
     </ClInclude>
     <ClInclude Include="..\src\util\lzss.h">

@@ -11,7 +11,7 @@
 
 namespace fv {
 
-enum class EntryKind { None, Pkx, Dat, Sdr };
+enum class EntryKind { None, Pkx, Dat, Sdr, Imported };
 
 struct EntryModel {
     int entry = -1;
@@ -26,6 +26,8 @@ public:
 
     std::string path;
     bool isArchive = true;
+    bool imported = false;  // an SMD / DAE / FBX / glTF / GLB / PMX file (view and export only)
+    std::vector<std::string> importNotes;
     Game game = Game::Unknown;
     Fsys fsys;
     std::vector<EntryModel> models;  // one per FSYS entry

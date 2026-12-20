@@ -1,4 +1,5 @@
 #include "document.h"
+#include "import/import.h"
 
 #include <cmath>
 #include <filesystem>
@@ -13,6 +14,19 @@ namespace fv {
 std::unique_ptr<Document> Document::open(const std::string& path) {
     auto doc = std::make_unique<Document>();
     doc->path = path;
+    if (isImportable(path)) {
+        // another tool's model: one pseudo-entry holding the converted model
+        doc->imported = true;
+        doc->isArchive = false;
+        FsysEntry e;
+        e.name = std::filesystem::path(path).filename().string();
+        doc->fsys.entries.push_back(std::move(e));
+        doc->models.resize(1);
+        doc->models[0].entry = 0;
+        doc->models[0].kind = EntryKind::Imported;
+        doc->models[0].model = importModel(path, &doc->importNotes);
+        return doc;
+    }
     Bytes raw = readFile(path);
     if (raw.size() >= 4 && std::memcmp(raw.data(), "FSYS", 4) == 0) {
         doc->fsys = Fsys::load(raw);
@@ -38,11 +52,13 @@ const char* Document::entryLabel(int e) const {
         case EntryKind::Pkx: return "PKX model";
         case EntryKind::Dat: return "DAT model";
         case EntryKind::Sdr: return "SDR model";
+        case EntryKind::Imported: return "imported model";
         default: return "data";
     }
 }
 
 void Document::reparse(int e) {
+    if (imported) return;  // nothing to re-read: the model is not backed by entry bytes
     EntryModel& em = models[e];
     em.entry = e;
     em.error.clear();
@@ -82,6 +98,8 @@ void Document::reparse(int e) {
 }
 
 void Document::save(const std::string& outPath) {
+    if (imported)
+        throw FormatError("an imported model is not an archive: export it, or use Replace model in an opened .fsys");
     if (isArchive) writeFile(outPath, fsys.save());
     else writeFile(outPath, fsys.entries[0].data);
     for (auto& e : fsys.entries) e.modified = false;
@@ -230,6 +248,7 @@ std::vector<int> Document::matchingSkeletons(int e) const {
 }
 
 BoneEditResult Document::editBones(int e, const BoneEdit& edit, bool alsoMatching) {
+    if (imported) throw FormatError("bone editing changes game files: export the imported model, or open a game archive");
     std::vector<int> targets{e};
     if (alsoMatching) for (int i : matchingSkeletons(e)) targets.push_back(i);
     std::vector<Bytes> before;
