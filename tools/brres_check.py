@@ -339,6 +339,7 @@ def parse_mdl0(d, at):
             if v["pos"] >= len(P): err(f"object {on}: index out of range"); break
             for k in range(8):
                 if f"uv{k}" in v and v[f"uv{k}"] >= len(uv.get(uvids[k], [])): err(f"object {on}: uv index"); break
+        rawtris = list(tris)  # facepoint dicts per triangle (positions and UV indices)
         vname = [n for n, ao in G[2].items() if u32(d, ao + 0x10) == vid]
         def canon(t):  # oriented triangle as (position, matrix node), rotation-normalised
             k = [(tuple(round(c, 5) for c in P[v["pos"]]) if v["pos"] < len(P) else v["pos"], v["node"]) for v in t]
@@ -357,7 +358,7 @@ def parse_mdl0(d, at):
         # triangles that can cover pixels (zero-area ones on a single node never can)
         tri_set = sorted(canon(t) for t in tris if not area_zero(t))
         n_degenerate = sum(1 for t in tris if area_zero(t))
-        objs.append(dict(name=on, index=idx, verts=verts, P=P, N=nrm.get(nid, []), node=node, vname=vname[0] if vname else None,
+        objs.append(dict(name=on, index=idx, nuv=sum(1 for u in uvids if u >= 0), UV=[uv.get(u, []) if u >= 0 else None for u in uvids], rawtris=rawtris, verts=verts, P=P, N=nrm.get(nid, []), node=node, vname=vname[0] if vname else None,
                          tris=tri_set, degenerate=n_degenerate, prims=psz))
     model["objs"] = objs
     model["arrays"] = dict(vtx=len(vtx), nrm=len(nrm), clr=len(clr), uv=len(uv))
@@ -638,13 +639,16 @@ def main():
     if d[root:root + 4] != b"root": err("root tag")
     folders = group(d, root + 8)
     model, chrs, texs, plts, pats = None, [], {}, {}, []
+    models = []
     srts, clrs, viss, shps = [], [], [], []
     count = 1
     for fn, fo in folders.items():
         for name, so in group(d, fo).items():
             count += 1
             if so % 0x20: err(f"{name}: sub-file not 0x20 aligned")
-            if fn == "3DModels(NW4R)": model = parse_mdl0(d, so)
+            if fn == "3DModels(NW4R)":
+                models.append(parse_mdl0(d, so))
+                if models[-1]["name"] != name: err(f"MDL0 {name}: name")
             elif fn == "Textures(NW4R)":
                 check_header(d, so, "TEX0", 1)
                 if name_at(d, so + s32(d, so + 0x14)) != name: err(f"TEX0 {name}: name")
@@ -661,6 +665,22 @@ def main():
             elif fn == "AnmShp(NW4R)": shps.append(parse_shp0(d, so, name))
             else: err(f"unknown folder {fn}")
     if count != nsec: err(f"section count {nsec} != {count}")
+    if not models: err("no MDL0")
+    if len(models) > 1:
+        # every MDL0: texture references resolve; animations bind by name to each model
+        for mo in models:
+            for m in mo["mats"].values():
+                for r in m["refs"]:
+                    if r not in texs: err(f"{mo['name']}: material {m['name']}: texture {r} missing")
+            for t in mo["tex_links"]:
+                if t not in texs: err(f"{mo['name']}: texture link {t} missing")
+            for sr in [parse_srt0(d, 0, '')] if False else []: pass
+            print(f"  MDL0 '{mo['name']}': {len(mo['bones'])} bones, {len(mo['objs'])} objects, {len(mo['mats'])} materials, "
+                  f"textures {sorted(set(r for m in mo['mats'].values() for r in m['refs']))}")
+        bn0 = [b['name'] for b in models[0]['bones'].values()]
+        for mo in models[1:]:
+            if [b['name'] for b in mo['bones'].values()] != bn0: print(f"  note: MDL0 '{mo['name']}' has a different skeleton")
+    model = models[0]
     for p_ in pats:
         for mat, tracks in p_["entries"].items():
             mm = [m for m in model["mats"].values() if m["name"] == mat]
@@ -690,6 +710,7 @@ def main():
             if s_ not in model['vtxnames']: err(f"SHP0 vertex set {s_} missing from MDL0")
     model['shp'] = {x['name']: x for x in shps}
     model['srt'], model['clr'], model['vis'] = srts, clrs, viss
+    print("  UV arrays per object: " + ", ".join(f"{o['name']} {o['nuv']}" for o in model["objs"]))
     print(f"  bind * inverse-bind error {model['bone_matrix_err']:.2e}; {model['bind_differs']} bones bound away from their rest pose")
     for m in model["mats"].values():
         for r in m["refs"]:

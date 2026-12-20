@@ -235,6 +235,7 @@ struct App {
         return mm->name;
     }   // show the bind (T) pose (default when the model has one)
     BrresOptions brawlOpt;  // which Brawl animation files to write
+    bool brawlAllEntries = false;  // every model entry (normal + shiny) in one BRRES
     char bonePrefixBuf[64] = "", matPrefixBuf[64] = "", vtxPrefixBuf[64] = "", nrmPrefixBuf[64] = "", clrPrefixBuf[64] = "";
     float frame = 0;
     bool playing = true, loop = true;
@@ -637,6 +638,24 @@ struct App {
                 ImGui::EndDisabled();
                 ImGui::Separator();
                 ImGui::MenuItem("Triangle strips (tristripper)", nullptr, &brawlOpt.triStrip);
+                ImGui::MenuItem("All entries in one BRRES (entry_0 + entry_1, normal + shiny)", nullptr, &brawlAllEntries);
+                ImGui::MenuItem("Game shaders (decompiled TEV)", nullptr, &brawlOpt.gameShaders);
+                ImGui::MenuItem("All UV layers (also those no texture uses)", nullptr, &brawlOpt.allUvLayers);
+                ImGui::MenuItem("Fold UVs into 0-1 (safe to edit in BrawlBox)", nullptr, &brawlOpt.foldUvs);
+                ImGui::TextUnformatted("Lighting brightness");
+                ImGui::SameLine();
+                for (int k : {1, 2, 4}) {
+                    char lbl[8];
+                    std::snprintf(lbl, sizeof lbl, "x%d", k);
+                    if (ImGui::RadioButton(lbl, brawlOpt.lightScale == k)) brawlOpt.lightScale = k;
+                    if (k != 4) ImGui::SameLine();
+                }
+                if (ImGui::IsItemHovered() || ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Brawl's stage lights and BrawlBox's preview light are dimmer than the game's;\n"
+                                      "x2 (default) brightens the lit colour, x1 keeps the game's levels.");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Off: plain materials - the base texture times the lit material colour in one TEV stage,\n"
+                                      "no game shader constants (no CLR0). Easier to edit in BrawlCrate.");
                 ImGui::SetNextItemWidth(160);
                 ImGui::InputTextWithHint("Bone name prefix", "e.g. gira_", bonePrefixBuf, sizeof bonePrefixBuf);
                 ImGui::SetNextItemWidth(160);
@@ -1440,10 +1459,24 @@ struct App {
                     bo.normalPrefix = nrmPrefixBuf;
                     bo.colorPrefix = clrPrefixBuf;
                     bo.tPose = tposeOn;  // T-pose shown -> T-posed MDL0
-                    BrresReport r = exportBrres(*m, doc->entryData(entry), p, bo);
-                    char buf[256];
-                    std::snprintf(buf, sizeof buf, "Wrote %s: %d bones, %d objects, %d triangles, %d facepoints, %d materials, %d TEX0, %d CHR0, %d SRT0, %d PAT0, %d CLR0, %d VIS0, %d SHP0%s",
-                                  p.c_str(), r.bones, r.objects, r.triangles, r.facepoints, r.materials, r.textures, r.chr0, r.srt0, r.pat0, r.clr0, r.vis0, r.shp0,
+                    BrresReport r;
+                    int nModels = 0;
+                    for (auto& em : doc->models) nModels += em.model != nullptr;
+                    if (brawlAllEntries && nModels > 1) {
+                        std::vector<Bytes> srcs;
+                        std::vector<BrresModel> list;
+                        for (size_t i = 0; i < doc->models.size(); ++i)
+                            if (doc->models[i].model) srcs.push_back(doc->entryData(int(i)));
+                        size_t k = 0;
+                        for (size_t i = 0; i < doc->models.size(); ++i)
+                            if (doc->models[i].model) list.push_back({doc->models[i].model.get(), &srcs[k++], doc->models[i].model->name});
+                        r = exportBrresMulti(list, p, bo);
+                    } else {
+                        r = exportBrres(*m, doc->entryData(entry), p, bo);
+                    }
+                    char buf[320];
+                    std::snprintf(buf, sizeof buf, "Wrote %s: %d MDL0, %d bones, %d objects, %d triangles, %d facepoints, %d materials, %d TEX0, %d CHR0, %d SRT0, %d PAT0, %d CLR0, %d VIS0, %d SHP0%s",
+                                  p.c_str(), r.models, r.bones, r.objects, r.triangles, r.facepoints, r.materials, r.textures, r.chr0, r.srt0, r.pat0, r.clr0, r.vis0, r.shp0,
                                   r.warnings.empty() ? "" : " (see console for warnings)");
                     for (auto& w : r.warnings) std::fprintf(stderr, "brres: %s\n", w.c_str());
                     setStatus(buf);

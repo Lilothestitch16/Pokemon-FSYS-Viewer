@@ -9,6 +9,8 @@
 #include <iostream>
 
 #include "app.h"
+#include <set>
+#include <sstream>
 #include "export/brres.h"
 #include "export/collada.h"
 #include "export/fbx.h"
@@ -81,12 +83,16 @@ static void usage() {
         "                                          built-in references (Dialga, Palkia, Giratina, Cresselia,\n"
         "                                          Uxie, Mesprit, Azelf, Darkrai, Arceus)\n"
         "  fsysview brawl <file> <out.brres> [--entry N] [--name NAME] [--rest-pose] [--no-anims]\n"
-        "                  [--bone-prefix TEXT] [--material-prefix TEXT] [--tristrip]\n"
+        "                  [--bone-prefix TEXT] [--material-prefix TEXT] [--tristrip] [--no-shaders] [--light-scale 1|2|4] [--all-entries | --entries 0,1] [--no-extra-uvs] [--no-uv-fold]\n"
         "                  [--vertex-prefix TEXT] [--normal-prefix TEXT] [--color-prefix TEXT] [--array-prefix TEXT (all three)]\n"
         "                  [--no-chr0] [--no-srt0] [--no-pat0] [--no-clr0] [--no-vis0] [--no-shp0] [--only chr0,srt0,...]\n"
         "                                          convert to Super Smash Bros. Brawl: MDL0 v9 (materials,\n"
         "                                          compiled TEV shaders), TEX0/PLT0, CHR0 v4, SRT0 v4,\n"
-        "                                          PAT0 v3, CLR0 v3, VIS0 v3, SHP0 v3\n"
+        "                                          PAT0 v3, CLR0 v3, VIS0 v3, SHP0 v3; --no-shaders: plain\n"
+        "                                          materials (base texture x lit material colour, 1 stage);\n"
+        "                                          --light-scale: brighten lit colour for Brawl's lights (default 2);\n"
+        "                                          --all-entries / --entries 0,1: several models (normal +\n"
+        "                                          shiny) in one BRRES\n"
         "  fsysview replace-texture <file> <entry> <texture#> <image.png> <out>\n"
         "                                          re-encode a PNG into the texture's GX format (mips rebuilt,\n"
         "                                          palette regenerated unless --keep-palette)\n"
@@ -378,6 +384,11 @@ int runCli(const std::vector<std::string>& a) {
                 if (a[i] == "--name" && i + 1 < a.size()) bo.modelName = a[i + 1];
                 if (a[i] == "--bone-prefix" && i + 1 < a.size()) bo.bonePrefix = a[i + 1];
                 if (a[i] == "--tristrip") bo.triStrip = true;
+                if (a[i] == "--no-shaders" || a[i] == "--plain-materials") bo.gameShaders = false;
+                if (a[i] == "--no-extra-uvs") bo.allUvLayers = false;
+                if (a[i] == "--no-uv-fold") bo.foldUvs = false;
+                if (a[i] == "--no-pack-arrays") bo.packArrays = false;
+                if (a[i] == "--light-scale" && i + 1 < a.size()) bo.lightScale = std::atoi(a[i + 1].c_str());
                 if (a[i] == "--material-prefix" && i + 1 < a.size()) bo.materialPrefix = a[i + 1];
                 if (a[i] == "--vertex-prefix" && i + 1 < a.size()) bo.vertexPrefix = a[i + 1];
                 if (a[i] == "--normal-prefix" && i + 1 < a.size()) bo.normalPrefix = a[i + 1];
@@ -385,11 +396,42 @@ int runCli(const std::vector<std::string>& a) {
                 if (a[i] == "--array-prefix" && i + 1 < a.size()) bo.vertexPrefix = bo.normalPrefix = bo.colorPrefix = a[i + 1];
                 if (a[i] == "--tev-test" && i + 1 < a.size()) bo.tevTestPath = a[i + 1];
             }
-            BrresReport r = exportBrres(*d->models[e].model, d->entryData(e), a[2], bo);
-            std::printf("wrote %s: MDL0 v9 (%d bones, %d objects, %d materials/shaders, up to %d TEV stages), "
-                        "%d TEX0, %d PLT0, %d CHR0, %d SRT0, %d PAT0, %d CLR0, %d VIS0, %d SHP0\n", a[2].c_str(), r.bones,
-                        r.objects, r.materials, r.maxStages, r.textures, r.palettes, r.chr0, r.srt0, r.pat0, r.clr0, r.vis0, r.shp0);
+            bool allEntries = false;
+            std::set<int> pick;  // --entries 0,1
+            for (size_t i = 3; i < a.size(); ++i) {
+                allEntries |= a[i] == "--all-entries";
+                if (a[i] == "--entries" && i + 1 < a.size()) {
+                    allEntries = true;
+                    std::stringstream ss(a[i + 1]);
+                    std::string t;
+                    while (std::getline(ss, t, ',')) if (!t.empty()) pick.insert(std::atoi(t.c_str()));
+                }
+            }
+            BrresReport r;
+            std::vector<Bytes> srcs;
+            if (allEntries) {
+                std::vector<BrresModel> list;
+                srcs.reserve(d->models.size());
+                auto want = [&](size_t i) { return d->models[i].model && (pick.empty() || pick.count(int(i))); };
+                for (size_t i = 0; i < d->models.size(); ++i)
+                    if (want(i)) srcs.push_back(d->entryData(int(i)));
+                size_t k = 0;
+                for (size_t i = 0; i < d->models.size(); ++i)
+                    if (want(i)) list.push_back({d->models[i].model.get(), &srcs[k++], d->models[i].model->name});
+                if (list.empty()) throw FormatError("--entries: no model entry with those numbers");
+                if (list.size() > 1 && !bo.modelName.empty()) std::printf("  note: --name ignored with --all-entries (each MDL0 keeps its entry name)\n");
+                bo.modelName.clear();
+                r = exportBrresMulti(list, a[2], bo);
+            } else {
+                r = exportBrres(*d->models[e].model, d->entryData(e), a[2], bo);
+            }
+            std::printf("wrote %s: %d x MDL0 v9 (%d bones, %d objects, %d materials/shaders, up to %d TEV stages%s), "
+                        "%d TEX0, %d PLT0, %d CHR0, %d SRT0, %d PAT0, %d CLR0, %d VIS0, %d SHP0\n", a[2].c_str(), r.models, r.bones,
+                        r.objects, r.materials, r.maxStages, bo.gameShaders ? "" : ", plain materials", r.textures, r.palettes, r.chr0, r.srt0, r.pat0, r.clr0, r.vis0, r.shp0);
             std::printf("  geometry: %d triangles, %d vertex indices sent%s\n", r.triangles, r.facepoints, bo.triStrip ? (", " + std::to_string(r.strips) + " triangle strips").c_str() : " (triangle lists)");
+            if (r.foldedUvs) std::printf("  %d triangle UV ranges moved into 0..1 (repeat / mirror wrapping no longer needed)\n", r.foldedUvs);
+            if (r.extraUvLayers) std::printf("  %d extra UV layer array(s) (mesh UV layers no texture reference uses)\n", r.extraUvLayers);
+            if (bo.lightScale > 1) std::printf("  lighting x%d on %d lit stage(s) (--light-scale 1 for the game's own levels)\n", bo.lightScale >= 4 ? 4 : 2, r.brightenedStages);
             if (r.weldedVertices) std::printf("  %d identical vertices merged\n", r.weldedVertices);
             if (r.degenerateRemoved) std::printf("  %d degenerate (zero-area) triangles removed\n", r.degenerateRemoved);
             if (r.duplicateTextures) std::printf("  %d duplicate texture(s) merged\n", r.duplicateTextures);

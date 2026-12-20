@@ -32,6 +32,11 @@ struct BrresOptions {
     bool tPose = true;           // MDL0 rest pose = T-pose (default); false: the game's rest pose          // MDL0 rest pose = T-pose (bind pose); bind and SRT then agree
     std::string tevTestPath;     // debug: write TEV test vectors (JSON) for validation
     bool skipHidden = true;      // drop meshes on hidden joints (HSD helper boxes)
+    bool packArrays = true;      // each vertex array value once, separate indices (BrawlBox-safe)
+    bool foldUvs = true;         // move each triangle's UVs into 0..1 (exact for repeat / mirror wrapping)
+    bool allUvLayers = true;     // also write the mesh UV layers no texture reference uses (UV1, UV2, ...)
+    int lightScale = 2;          // TEV scale on the stage that multiplies by the lighting colour: 1, 2 or 4
+    bool gameShaders = true;     // false: plain materials (base texture x lit material colour, one TEV stage)
 };
 
 struct BrresReport {
@@ -43,9 +48,23 @@ struct BrresReport {
     int triangles = 0;               // triangles written
     int degenerateRemoved = 0;       // zero-area triangles dropped (tristrip option)  // images merged because their data was identical
     int maxStages = 0;
+    int models = 1;                  // MDL0s in the file
+    int brightenedStages = 0;
+    int extraUvLayers = 0;
+    int foldedUvs = 0;               // triangle UV ranges moved into 0..1           // UV arrays written for layers no texture reference uses        // lit stages given the light scale
     std::vector<std::string> warnings;
 };
 
 BrresReport exportBrres(const Model& m, const Bytes& entryData, const std::string& path, const BrresOptions& opt = {});
+
+// Several models in one BRRES (e.g. a Pokemon and its shiny form): one MDL0 each,
+// textures shared when identical (renamed when only the name clashes), and a later
+// model's animations only when they differ from the first model's.
+struct BrresModel {
+    const Model* model = nullptr;
+    const Bytes* src = nullptr;   // entry data the model was read from
+    std::string name;             // MDL0 name
+};
+BrresReport exportBrresMulti(const std::vector<BrresModel>& models, const std::string& path, const BrresOptions& opt = {});
 
 }  // namespace fv

@@ -7,11 +7,13 @@
 #include <array>
 #include <cctype>
 #include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <set>
+#include <stdexcept>
 
 #include "formats/gxtexture.h"
 #include "scene/tev.h"
@@ -159,7 +161,9 @@ struct OutObject {
     int material = -1, srcMesh = -1;
     int singleNode = -1;  // >=0: single bound
     std::vector<OutVertex> v;
-    std::vector<std::vector<Vec2>> uvSets;  // baked per texgen layer
+    std::vector<std::vector<Vec2>> uvSets;  // baked per texgen layer, then the mesh's other UV layers
+    int texUvArrays = 0;                     // arrays used by the material's texture references
+    std::vector<std::array<int, 2>> uvWrap;  // per UV array: wrap S/T of its texture layer (-1: fold never)
     std::vector<uint32_t> tri;
     bool hasColor = false;
     bool texMtx = false;  // per-vertex env texture matrices
@@ -178,6 +182,7 @@ struct OutMaterial {
     tev::Program prog;
     std::vector<OutLayer> layers;     // brawl texture refs in order
     std::map<int, int> layerToRef;    // program layer -> ref index
+    std::vector<int> uvOnlyLayers;    // plain materials: the game's other UV-mapped layers (UV arrays, no texture ref)
     int cull = 2;
     bool xlu = false;
 };
@@ -549,10 +554,30 @@ Vec4 evalProgram(const tev::Program& p, const Material* mat, const EvalIn& in, c
     return node[p.root];
 }
 
+// ========================================================================
+// One subfile (MDL0, TEX0, CHR0, ...) cut out of a finished BRRES, with its
+// name strings still unresolved, so several exports can be put in one file.
+struct SubFile {
+    std::string folder, name;
+    Bytes data;                         // +0x0C (offset to the BRRES header) is set when written
+    std::vector<StrFix> fx;             // positions relative to the subfile start
+};
+struct Parts {
+    std::string modelName;
+    std::vector<SubFile> files;
+};
+
+BrresReport exportBrresImpl(const Model& m, const Bytes& src, const std::string& path, const BrresOptions& opt, Parts* parts);
+
 }  // namespace
 
-// ========================================================================
 BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& path, const BrresOptions& opt) {
+    return exportBrresImpl(m, src, path, opt, nullptr);
+}
+
+namespace {
+
+BrresReport exportBrresImpl(const Model& m, const Bytes& src, const std::string& path, const BrresOptions& opt, Parts* parts) {
     BrresReport rep;
     std::string modelName = sanitize(opt.modelName.empty() ? m.name : opt.modelName, "model");
     // optional name prefixes (bones: MDL0, CHR0, VIS0; materials: MDL0, shaders, SRT0, PAT0, CLR0)
@@ -624,9 +649,26 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
             om.src = int(i);
             om.name = uniqueName(used, matPrefix + sanitize(m.materials[i].name, "mat" + std::to_string(i)));
             om.prog = tev::build(m, &m.materials[i]);
+            // Plain materials: only the base texture (the first UV-mapped layer,
+            // or the first layer when every layer is a reflection map).
+            int baseLayer = -1;
+            if (!opt.gameShaders) {
+                for (const tev::TexGen& g : om.prog.texgens)
+                    if (imageTex.count(m.materials[i].layers[g.layer].image) && g.kind != tev::CoordKind::Reflection &&
+                        g.kind != tev::CoordKind::Highlight) { baseLayer = g.layer; break; }
+                if (baseLayer < 0)
+                    for (const tev::TexGen& g : om.prog.texgens)
+                        if (imageTex.count(m.materials[i].layers[g.layer].image)) { baseLayer = g.layer; break; }
+            }
             for (const tev::TexGen& g : om.prog.texgens) {
                 const TexLayer& L = m.materials[i].layers[g.layer];
                 if (!imageTex.count(L.image)) continue;
+                if (!opt.gameShaders && g.layer != baseLayer) {
+                    // keep the layer's UV array, as the game-shader export has it
+                    bool env = g.kind == tev::CoordKind::Reflection || g.kind == tev::CoordKind::Highlight;
+                    if (!env && om.uvOnlyLayers.size() < 7) om.uvOnlyLayers.push_back(g.layer);
+                    continue;
+                }
                 om.layerToRef[g.layer] = int(om.layers.size());
                 om.layers.push_back({g.layer, L.image, g.kind == tev::CoordKind::Reflection || g.kind == tev::CoordKind::Highlight, -1});
                 if (om.layers.size() >= 8) break;
@@ -640,6 +682,13 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
         mats.push_back(std::move(def));
     }
     int defaultMat = int(mats.size()) - 1;
+
+    // texture layers with UV animation (their coordinates must keep the game's values)
+    std::set<std::pair<int, int>> animatedLayers;
+    for (const Animation& A : m.anims)
+        for (auto& t : A.texs)
+            for (auto& [ch, c] : t.curves)
+                if (ch >= TC_TRAU && ch <= TC_ROTZ && !c.keys.empty()) animatedLayers.insert({t.material, t.layer});
 
     // ---------------------------------------------------------- objects
     std::vector<Influence> influences;
@@ -765,6 +814,7 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
             for (size_t r = 0; r < om.layers.size(); ++r) {
                 if (om.layers[r].env) {
                     o.uvSets.push_back({});  // placeholder (no coordinates needed)
+                    o.uvWrap.push_back({-1, -1});
                     if (o.singleNode < 0) { o.texMtx = true; o.envGens.push_back(int(r)); }
                     continue;
                 }
@@ -780,6 +830,128 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
                               tm.at(1, 0) * s.x + tm.at(1, 1) * s.y + tm.at(1, 2) + tm.at(1, 3)};
                 }
                 o.uvSets.push_back(uv);
+                bool anim = animatedLayers.count({om.src, om.layers[r].srcLayer}) > 0;
+                o.uvWrap.push_back({anim ? -1 : L.wrapS, anim ? -1 : L.wrapT});
+            }
+            // Plain materials: the UV arrays of the game's other texture layers, after the
+            // base texture's (same coordinates as with the game shaders, texture matrix applied).
+            for (int layer : om.uvOnlyLayers) {
+                const TexLayer& L = sm->layers[layer];
+                tev::TexGen g;
+                g.layer = layer;
+                Mat4 tm = tev::texGenMatrix(om.prog, g, *sm, nullptr, Vec3(0, 0, 1));
+                std::vector<Vec2> uv(me.verts.size());
+                int set = std::clamp(L.uvSet, 0, 3);
+                for (size_t vi = 0; vi < me.verts.size(); ++vi) {
+                    Vec2 s2 = me.verts[vi].uv[set];
+                    uv[vi] = {tm.at(0, 0) * s2.x + tm.at(0, 1) * s2.y + tm.at(0, 2) + tm.at(0, 3),
+                              tm.at(1, 0) * s2.x + tm.at(1, 1) * s2.y + tm.at(1, 2) + tm.at(1, 3)};
+                }
+                o.uvSets.push_back(std::move(uv));
+                bool anim = animatedLayers.count({om.src, layer}) > 0;
+                o.uvWrap.push_back({anim ? -1 : L.wrapS, anim ? -1 : L.wrapT});
+            }
+            // The mesh's own UV layers. Arrays the texture references use come first (so
+            // every object of a material numbers its texgen sources the same way); then
+            // each UV layer of the mesh that is not already one of them, as is, so all of
+            // the model's UV layers are in the MDL0 (GX allows 8 per object).
+            o.texUvArrays = 0;
+            for (auto& set : o.uvSets) o.texUvArrays += !set.empty();
+            if (opt.allUvLayers) {
+                int nRaw = std::clamp(me.uvCount, 0, 4);
+                for (int u = 0; u < nRaw; ++u) {
+                    int used = 0;
+                    for (auto& set : o.uvSets) used += !set.empty();
+                    if (used >= 8) { rep.warnings.push_back("mesh " + me.name + ": more than 8 UV arrays, UV layer " + std::to_string(u) + " left out"); break; }
+                    std::vector<Vec2> raw(me.verts.size());
+                    for (size_t vi = 0; vi < me.verts.size(); ++vi) raw[vi] = me.verts[vi].uv[u];
+                    bool have = false;
+                    for (auto& set : o.uvSets) {
+                        if (set.size() != raw.size()) continue;
+                        bool same = true;
+                        for (size_t vi = 0; vi < raw.size() && same; ++vi) same = set[vi].x == raw[vi].x && set[vi].y == raw[vi].y;
+                        if (same) { have = true; break; }
+                    }
+                    if (have) continue;
+                    o.uvSets.push_back(std::move(raw));
+                    o.uvWrap.push_back({-1, -1});
+                    ++rep.extraUvLayers;
+                }
+            }
+            // Fold UVs into 0..1. Repeat and mirror wrapping only need the coordinates
+            // modulo one period (repeat) or two (mirror), so a triangle lying inside one
+            // period [k, k+1] can be moved to [0, 1] exactly: shifted by k, and also
+            // reflected when k is odd under mirroring. Then the texture shows the same with
+            // any wrap mode, so materials edited or rebuilt in BrawlBox / BrawlCrate (which
+            // often reset wrapping to repeat or clamp) still map correctly. Corners shared
+            // by triangles in different periods are split. Layers with texture SRT animation
+            // and triangles across a period boundary are left as they are.
+            if (opt.foldUvs) {
+                size_t nArr = o.uvSets.size();
+                auto foldOf = [](float lo, float hi) -> int {  // period index, or INT_MIN if across a boundary
+                    float k = std::floor(lo + 1e-5f);
+                    if (hi > k + 1 + 1e-5f) return INT_MIN;
+                    return int(k);
+                };
+                std::map<std::pair<uint32_t, std::vector<int>>, uint32_t> remapV;
+                std::vector<OutVertex> nv;
+                std::vector<std::vector<Vec2>> nuv(nArr);
+                std::vector<std::vector<Vec3>> nmp(o.morphPos.size()), nmn(o.morphNrm.size());
+                std::vector<uint32_t> ntri;
+                bool changed = false;
+                for (size_t t = 0; t + 2 < o.tri.size(); t += 3) {
+                    std::vector<int> key(nArr * 2, 0);
+                    for (size_t a = 0; a < nArr; ++a) {
+                        if (o.uvSets[a].empty()) continue;
+                        for (int ax = 0; ax < 2; ++ax) {
+                            int w = o.uvWrap[a][size_t(ax)];
+                            if (w != 1 && w != 2) continue;
+                            float lo = 1e30f, hi = -1e30f;
+                            for (int k = 0; k < 3; ++k) {
+                                const Vec2& q = o.uvSets[a][o.tri[t + size_t(k)]];
+                                float x = ax ? q.y : q.x;
+                                lo = std::min(lo, x); hi = std::max(hi, x);
+                            }
+                            int k = foldOf(lo, hi);
+                            if (k == INT_MIN || k == 0) continue;
+                            key[a * 2 + size_t(ax)] = (w == 2 && (k & 1)) ? k * 2 + 1 : k * 2;  // low bit: reflect
+                            ++rep.foldedUvs;
+                        }
+                    }
+                    for (int k = 0; k < 3; ++k) {
+                        uint32_t vi = o.tri[t + size_t(k)];
+                        auto it = remapV.find({vi, key});
+                        if (it == remapV.end()) {
+                            uint32_t ni = uint32_t(nv.size());
+                            it = remapV.emplace(std::make_pair(vi, key), ni).first;
+                            nv.push_back(o.v[vi]);
+                            for (size_t a = 0; a < nArr; ++a) {
+                                if (o.uvSets[a].empty()) continue;
+                                Vec2 q = o.uvSets[a][vi];
+                                for (int ax = 0; ax < 2; ++ax) {
+                                    int code = key[a * 2 + size_t(ax)];
+                                    if (!code) continue;
+                                    int kk = code >> 1;  // arithmetic shift keeps the sign
+                                    bool refl = code & 1;
+                                    float& x = ax ? q.y : q.x;
+                                    x = refl ? float(kk + 1) - x : x - float(kk);
+                                    changed = true;
+                                }
+                                nuv[a].push_back(q);
+                            }
+                            for (size_t mt = 0; mt < nmp.size(); ++mt) nmp[mt].push_back(o.morphPos[mt][vi]);
+                            for (size_t mt = 0; mt < nmn.size(); ++mt) nmn[mt].push_back(o.morphNrm[mt][vi]);
+                        }
+                        ntri.push_back(it->second);
+                    }
+                }
+                if (changed) {
+                    o.v = std::move(nv);
+                    for (size_t a = 0; a < nArr; ++a) if (!o.uvSets[a].empty()) o.uvSets[a] = std::move(nuv[a]);
+                    o.morphPos = std::move(nmp);
+                    o.morphNrm = std::move(nmn);
+                    o.tri = std::move(ntri);
+                }
             }
             if (sm) {
                 // material-level cull taken from the first mesh using it
@@ -859,9 +1031,12 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
     // compile shaders
     std::vector<HwShader> shaders;
     for (OutMaterial& om : mats) {
-        HwShader hs = compileTev(om.prog, om.src >= 0 ? &m.materials[om.src] : nullptr, om.layerToRef);
+        HwShader hs;
+        if (opt.gameShaders) hs = compileTev(om.prog, om.src >= 0 ? &m.materials[om.src] : nullptr, om.layerToRef);
+        else hs.ok = false;  // plain material: one stage, texture x lighting colour
         if (!hs.ok || hs.stages.empty()) {
-            rep.warnings.push_back("material " + om.name + ": " + (hs.error.empty() ? "empty shader" : hs.error) + ", using a simple shader");
+            if (opt.gameShaders)
+                rep.warnings.push_back("material " + om.name + ": " + (hs.error.empty() ? "empty shader" : hs.error) + ", using a simple shader");
             // fallback: tex0 * COLOR0
             hs = HwShader();
             HwStage h;
@@ -872,6 +1047,24 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
             else { h.colorEnv = 10 | 15 << 4 | 15 << 8 | 15 << 12 | 1 << 19; h.alphaEnv = 5 << 4 | 7 << 7 | 7 << 10 | 7 << 13 | 1 << 19; }
             hs.stages.push_back(h);
         }
+        // Brighter lighting: Brawl's stage lights (and BrawlBox / BrawlCrate's preview
+        // light) are much dimmer than the light the game models were made for, so the
+        // lit colour comes out dark. The stage that multiplies by the lighting colour
+        // (a = 0, d = 0, RASC as b or c) gets a TEV scale of x2 or x4; additive terms
+        // (specular, emission) and alpha are left alone.
+        bool litRas = om.prog.ras0 == tev::RasMode::Lit || om.prog.ras0 == tev::RasMode::VertexLit;
+        int scaleCode = opt.lightScale >= 4 ? 2 : opt.lightScale >= 2 ? 1 : 0;
+        if (litRas && scaleCode)
+            for (HwStage& h : hs.stages) {
+                if (h.chan != 0) continue;
+                uint32_t e = h.colorEnv;
+                uint32_t d = e & 15, c = (e >> 4) & 15, bb = (e >> 8) & 15, a = (e >> 12) & 15;
+                uint32_t bias = (e >> 16) & 3, scale = (e >> 20) & 3;
+                if (a == 15 && d == 15 && (bb == 10 || c == 10) && bias == 0 && scale == 0) {
+                    h.colorEnv = (e & ~(3u << 20)) | uint32_t(scaleCode) << 20;
+                    ++rep.brightenedStages;
+                }
+            }
         rep.maxStages = std::max(rep.maxStages, int(hs.stages.size()));
         shaders.push_back(hs);
     }
@@ -970,7 +1163,7 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
             bool texAnim = false;
             for (auto& t : A.texs) for (auto& [ch, c] : t.curves) texAnim |= ch != TC_TIMG && !c.keys.empty();
             bool matAnim = !A.mats.empty();
-            bool wantSrt = opt.srt0 && texAnim, wantClr = opt.clr0 && (matAnim || texAnim);
+            bool wantSrt = opt.srt0 && texAnim, wantClr = opt.clr0 && opt.gameShaders && (matAnim || texAnim);  // CLR0 drives shader constants
             bool wantVis = opt.vis0 && !A.bones.empty() && !noBones, wantShp = opt.shp0 && !A.morphs.empty();
             if (!wantSrt && !wantClr && !wantVis && !wantShp) continue;
             AnimExtra X;
@@ -1419,7 +1612,7 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
         size_t nref = om.layers.size();
         size_t dlRel = alignUp(0x414 + nref * 0x34, 0x20);
         size_t total = dlRel + 0x180;
-        bool chan2 = om.prog.usesRas1;
+        bool chan2 = opt.gameShaders && om.prog.usesRas1;
         b.u32(uint32_t(total)); b.i32(-int32_t(at - mdl));
         fx.push_back({b.pos(), at, om.name}); b.u32(0);
         b.u32(uint32_t(mi));
@@ -1451,7 +1644,16 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
         bool lit = ras == tev::RasMode::Lit || ras == tev::RasMode::VertexLit;
         bool vtx = ras == tev::RasMode::Vertex || ras == tev::RasMode::VertexLit;
         b.u32(63);
-        b.u32(0xFFFFFFFF);  // material colour (lit modes: diffuse lights * 1.0, as in the decompiled program)
+        if (opt.gameShaders || !sm) {
+            b.u32(0xFFFFFFFF);  // material colour (lit modes: diffuse lights * 1.0, as in the decompiled program)
+        } else {
+            // Plain material: the colour the game multiplies the texture with is the
+            // material colour (HSD diffuse; Battle Revolution materials carry their
+            // colour in the shader, so white), its alpha the material alpha.
+            Vec4 c = sm->sdr.valid ? Vec4(1, 1, 1, 1) : sm->diffuse;
+            auto by = [](float v) { return uint32_t(std::lround(std::clamp(v, 0.f, 1.f) * 255)); };
+            b.u8(by(c.x)); b.u8(by(c.y)); b.u8(by(c.z)); b.u8(by(sm->alpha));
+        }
         Vec4 amb = sm ? sm->ambient : Vec4(0.5f, 0.5f, 0.5f, 1);
         b.u8(uint32_t(std::lround(std::clamp(amb.x, 0.f, 1.f) * 255))); b.u8(uint32_t(std::lround(std::clamp(amb.y, 0.f, 1.f) * 255)));
         b.u8(uint32_t(std::lround(std::clamp(amb.z, 0.f, 1.f) * 255))); b.u8(0xFF);
@@ -1587,9 +1789,81 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
         ++rep.shaders;
     }
 
+    // ---- per-attribute arrays without repeated entries
+    // Every array holds each value once, with its own index per facepoint (as Nintendo's
+    // and BrawlBox's own models do). BrawlBox / BrawlCrate pick a rebuilt object's index
+    // size (8 or 16 bit) from the number of distinct values; with repeated entries a UV
+    // array of 476 entries but < 256 distinct values was rewritten with 8-bit indices
+    // that still pointed past 255, scrambling the UVs (Palkia's fins after an edit).
+    struct Packed {
+        std::vector<uint32_t> pos, nrm, clr;
+        std::vector<std::vector<uint32_t>> uv;    // per UV set (empty set: none)
+        std::vector<Vec3> P, N;
+        std::vector<std::vector<Vec3>> MP, MN;    // morph targets, parallel to P / N
+        std::vector<Vec4> C;
+        std::vector<std::vector<Vec2>> UV;
+    };
+    std::vector<Packed> packed(objs.size());
+    for (size_t oi = 0; oi < objs.size(); ++oi) {
+        const OutObject& o = objs[oi];
+        Packed& k = packed[oi];
+        auto bitsOf = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; };
+        size_t n = o.v.size();
+        k.MP.resize(o.morphPos.size());
+        k.MN.resize(o.morphNrm.size());
+        if (opt.packArrays) {
+            std::map<std::vector<uint32_t>, uint32_t> sp, sn, sc;
+            for (size_t vi = 0; vi < n; ++vi) {
+                std::vector<uint32_t> key;
+                for (int c = 0; c < 3; ++c) key.push_back(bitsOf(o.v[vi].pos[c]));
+                for (auto& mp : o.morphPos) for (int c = 0; c < 3; ++c) key.push_back(bitsOf(mp[vi][c]));
+                auto [it, fresh] = sp.emplace(key, uint32_t(k.P.size()));
+                if (fresh) { k.P.push_back(o.v[vi].pos); for (size_t t = 0; t < o.morphPos.size(); ++t) k.MP[t].push_back(o.morphPos[t][vi]); }
+                k.pos.push_back(it->second);
+                key.clear();
+                for (int c = 0; c < 3; ++c) key.push_back(bitsOf(o.v[vi].nrm[c]));
+                for (auto& mn : o.morphNrm) for (int c = 0; c < 3; ++c) key.push_back(bitsOf(mn[vi][c]));
+                auto [jt, fresh2] = sn.emplace(key, uint32_t(k.N.size()));
+                if (fresh2) { k.N.push_back(o.v[vi].nrm); for (size_t t = 0; t < o.morphNrm.size(); ++t) k.MN[t].push_back(o.morphNrm[t][vi]); }
+                k.nrm.push_back(jt->second);
+                if (o.hasColor) {
+                    key.clear();
+                    for (int c = 0; c < 4; ++c) key.push_back(uint32_t(std::lround(std::clamp(o.v[vi].color[c], 0.f, 1.f) * 255)));
+                    auto [ct, fresh3] = sc.emplace(key, uint32_t(k.C.size()));
+                    if (fresh3) k.C.push_back(o.v[vi].color);
+                    k.clr.push_back(ct->second);
+                }
+            }
+            for (auto& set : o.uvSets) {
+                k.uv.emplace_back();
+                k.UV.emplace_back();
+                if (set.empty()) continue;
+                std::map<std::pair<uint32_t, uint32_t>, uint32_t> su;
+                for (size_t vi = 0; vi < n; ++vi) {
+                    auto [it, fresh] = su.emplace(std::make_pair(bitsOf(set[vi].x), bitsOf(set[vi].y)), uint32_t(k.UV.back().size()));
+                    if (fresh) k.UV.back().push_back(set[vi]);
+                    k.uv.back().push_back(it->second);
+                }
+            }
+        } else {
+            for (size_t vi = 0; vi < n; ++vi) {
+                k.pos.push_back(uint32_t(vi)); k.nrm.push_back(uint32_t(vi)); k.P.push_back(o.v[vi].pos); k.N.push_back(o.v[vi].nrm);
+                if (o.hasColor) { k.clr.push_back(uint32_t(vi)); k.C.push_back(o.v[vi].color); }
+            }
+            k.MP = o.morphPos;
+            k.MN = o.morphNrm;
+            for (auto& set : o.uvSets) {
+                k.uv.emplace_back();
+                k.UV.push_back(set);
+                for (size_t vi = 0; vi < set.size(); ++vi) k.uv.back().push_back(uint32_t(vi));
+            }
+        }
+    }
+
     // ---- objects
     for (size_t oi = 0; oi < objs.size(); ++oi) {
         const OutObject& o = objs[oi];
+        const Packed& pk = packed[oi];
         b.align(0x20);
         size_t at = b.pos();
         setData(b, gObj, oi, at);
@@ -1651,9 +1925,10 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
                     pb.u8(uint32_t(slot * 3));
                     if (o.texMtx) for (size_t e = 0; e < o.envGens.size(); ++e) pb.u8(uint32_t(30 + slot * 3));
                 }
-                pb.u16(vi); pb.u16(vi);
-                if (o.hasColor) pb.u16(vi);
-                for (int u = 0; u < nUv; ++u) pb.u16(vi);
+                pb.u16(pk.pos[vi]); pb.u16(pk.nrm[vi]);
+                if (o.hasColor) pb.u16(pk.clr[vi]);
+                for (size_t u = 0; u < pk.uv.size(); ++u)
+                    if (!o.uvSets[u].empty()) pb.u16(pk.uv[u][vi]);
                 ++facepoints;
             };
             // GX front faces are clockwise in both games: the original order is kept
@@ -1751,13 +2026,12 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
     };
     for (size_t oi = 0; oi < objs.size(); ++oi) {
         const OutObject& o = objs[oi];
-        std::vector<Vec3> P, N;
-        for (auto& v : o.v) { P.push_back(v.pos); N.push_back(v.nrm); }
-        posArray(oa[oi].vtx, P);
-        nrmArray(oa[oi].nrm, N);
+        const Packed& pk = packed[oi];
+        posArray(oa[oi].vtx, pk.P);
+        nrmArray(oa[oi].nrm, pk.N);
         for (size_t k = 0; k < o.morphPos.size(); ++k) {
-            posArray(morphVtx[oi][k], o.morphPos[k]);
-            nrmArray(morphNrm[oi][k], o.morphNrm[k]);
+            posArray(morphVtx[oi][k], pk.MP[k]);
+            nrmArray(morphNrm[oi][k], pk.MN[k]);
         }
         size_t at;
         // colours
@@ -1765,17 +2039,17 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
             at = b.pos();
             setData(b, gClr, oa[oi].clr, at);
             arrayHeader(at, 0x20, clrNames[oa[oi].clr], oa[oi].clr);
-            b.u32(1); b.u32(5); b.u8(4); b.u8(0); b.u16(uint32_t(o.v.size()));
+            b.u32(1); b.u32(5); b.u8(4); b.u8(0); b.u16(uint32_t(pk.C.size()));
             while (b.pos() < at + 0x20) b.u8(0);
-            for (auto& v : o.v)
-                for (int k = 0; k < 4; ++k) b.u8(uint32_t(std::lround(std::clamp(v.color[k], 0.f, 1.f) * 255)));
+            for (auto& c : pk.C)
+                for (int k = 0; k < 4; ++k) b.u8(uint32_t(std::lround(std::clamp(c[k], 0.f, 1.f) * 255)));
             b.align(0x20);
             b.put32(at, uint32_t(b.pos() - at));
         }
         // UVs
         for (size_t u = 0; u < o.uvSets.size(); ++u) {
             if (oa[oi].uv[u] < 0) continue;
-            const auto& uv = o.uvSets[u];
+            const auto& uv = pk.UV[u];
             at = b.pos();
             setData(b, gUv, oa[oi].uv[u], at);
             arrayHeader(at, 0x40, uvNames[oa[oi].uv[u]], oa[oi].uv[u]);
@@ -2239,6 +2513,26 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
         }
     }
 
+    if (parts) {
+        parts->modelName = modelName;
+        for (const std::string& fn : folders) {
+            const Group& g = folderGroup[fn];
+            for (size_t i = 0; i < g.names.size(); ++i) {
+                size_t at = g.at + size_t(int32_t(rd32(b.d, g.dataPos(i))));
+                size_t size = rd32(b.d, at + 4);
+                SubFile sf;
+                sf.folder = fn;
+                sf.name = g.names[i];
+                sf.data.assign(b.d.begin() + long(at), b.d.begin() + long(at + size));
+                wr32(sf.data, 0x0C, 0);
+                for (const StrFix& f : fx)
+                    if (f.base >= at && f.base < at + size && f.pos >= at && f.pos < at + size) sf.fx.push_back({f.pos - at, f.base - at, f.s});
+                parts->files.push_back(std::move(sf));
+            }
+        }
+        return rep;
+    }
+
     // ======================================================== strings
     b.align(4);
     std::map<std::string, size_t> strAt;
@@ -2257,6 +2551,157 @@ BrresReport exportBrres(const Model& m, const Bytes& src, const std::string& pat
     b.put16(14, uint32_t(sections));
     writeFile(path, b.d);
     return rep;
+}
+
+// Writes subfiles into one BRRES: root folders in the usual order, each folder's
+// entries, the subfiles, then the shared string pool.
+Bytes assembleBrres(const std::vector<SubFile>& files) {
+    static const char* order[] = {"3DModels(NW4R)", "Textures(NW4R)", "Palettes(NW4R)", "AnmChr(NW4R)", "AnmClr(NW4R)",
+                                  "AnmTexSrt(NW4R)", "AnmTexPat(NW4R)", "AnmShp(NW4R)", "AnmVis(NW4R)"};
+    std::vector<std::string> folders;
+    std::map<std::string, std::vector<size_t>> inFolder;
+    for (size_t i = 0; i < files.size(); ++i) inFolder[files[i].folder].push_back(i);
+    for (const char* f : order) if (inFolder.count(f)) folders.push_back(f);
+    for (auto& [f, v] : inFolder) if (std::find(folders.begin(), folders.end(), f) == folders.end()) folders.push_back(f);
+    Buf b;
+    std::vector<StrFix> fx;
+    b.tag("bres"); b.u16(0xFEFF); b.u16(0); b.u32(0); b.u16(0x10); b.u16(0);
+    size_t rootAt = b.pos();
+    b.tag("root"); b.u32(0);
+    Group master = writeGroup(b, fx, folders);
+    std::map<std::string, Group> groups;
+    for (size_t f = 0; f < folders.size(); ++f) {
+        setData(b, master, f, b.pos());
+        std::vector<std::string> names;
+        for (size_t i : inFolder[folders[f]]) names.push_back(files[i].name);
+        groups[folders[f]] = writeGroup(b, fx, names);
+    }
+    b.put32(rootAt + 4, uint32_t(b.pos() - rootAt));
+    int sections = 1;
+    for (const std::string& fn : folders) {
+        const auto& idx = inFolder[fn];
+        for (size_t k = 0; k < idx.size(); ++k) {
+            const SubFile& sf = files[idx[k]];
+            b.align(0x20);
+            size_t at = b.pos();
+            setData(b, groups[fn], k, at);
+            b.d.insert(b.d.end(), sf.data.begin(), sf.data.end());
+            b.put32(at + 0x0C, uint32_t(-int32_t(at)));
+            for (const StrFix& f : sf.fx) fx.push_back({f.pos + at, f.base + at, f.s});
+            ++sections;
+        }
+    }
+    b.align(4);
+    std::map<std::string, size_t> strAt;
+    std::set<std::string> all;
+    for (auto& f : fx) all.insert(f.s);
+    for (const std::string& str : all) {
+        b.u32(uint32_t(str.size()));
+        strAt[str] = b.pos();
+        for (char c : str) b.u8(uint8_t(c));
+        b.u8(0);
+        b.align(4);
+    }
+    for (auto& f : fx) b.put32(f.pos, uint32_t(int32_t(strAt[f.s]) - int32_t(f.base)));
+    b.align(0x20);
+    b.put32(8, uint32_t(b.pos()));
+    b.put16(14, uint32_t(sections));
+    return b.d;
+}
+
+}  // namespace
+
+BrresReport exportBrresMulti(const std::vector<BrresModel>& models, const std::string& path, const BrresOptions& opt) {
+    if (models.empty()) throw std::runtime_error("no models to export");
+    BrresReport total;
+    total.models = 0;
+    std::vector<SubFile> out;
+    std::set<std::string> names;  // folder + name in use
+    // first model's textures / palettes by content, so a later model reuses identical ones
+    std::map<Bytes, std::string> texByContent;
+    std::vector<Parts> all(models.size());
+    for (size_t mi = 0; mi < models.size(); ++mi) {
+        BrresOptions o = opt;
+        o.modelName = models[mi].name;
+        BrresReport r = exportBrresImpl(*models[mi].model, *models[mi].src, path, o, &all[mi]);
+        Parts& P = all[mi];
+        // textures: content = TEX0 (+ PLT0 of the same name)
+        std::map<std::string, Bytes> content;
+        for (auto& f : P.files)
+            if (f.folder == "Textures(NW4R)" || f.folder == "Palettes(NW4R)") {
+                Bytes& c = content[f.name];
+                c.insert(c.end(), f.data.begin(), f.data.end());
+            }
+        std::map<std::string, std::string> rename;  // this model's texture name -> name in the file
+        std::set<std::string> dropTex;
+        for (auto& [nm, c] : content) {
+            auto it = texByContent.find(c);
+            if (it != texByContent.end()) { rename[nm] = it->second; dropTex.insert(nm); continue; }
+            std::string use = nm;
+            for (int k = 1; names.count("Textures(NW4R)/" + use) || names.count("Palettes(NW4R)/" + use); ++k)
+                use = nm + "_" + std::to_string(mi) + (k > 1 ? "_" + std::to_string(k) : "");
+            if (use != nm) rename[nm] = use;
+            texByContent[c] = use;
+        }
+        // animations: a later model's animation is kept only if it differs from the
+        // first model's animation of the same name (the skeleton and material names are
+        // shared, so the first model's animations already play on it)
+        auto animKey = [&](const Parts& Q, const SubFile& f) {
+            std::string n = f.name;
+            if (n.compare(0, Q.modelName.size(), Q.modelName) == 0) n = n.substr(Q.modelName.size());
+            return f.folder + "/" + n;
+        };
+        std::map<std::string, const SubFile*> firstAnims;
+        if (mi > 0)
+            for (auto& f : all[0].files)
+                if (f.folder.rfind("Anm", 0) == 0) firstAnims[animKey(all[0], f)] = &f;
+        for (auto& f : P.files) {
+            bool isTex = f.folder == "Textures(NW4R)" || f.folder == "Palettes(NW4R)";
+            if (isTex && dropTex.count(f.name)) continue;
+            if (mi > 0 && f.folder.rfind("Anm", 0) == 0) {
+                auto it = firstAnims.find(animKey(P, f));
+                if (it != firstAnims.end() && it->second->data == f.data) continue;
+            }
+            SubFile g = f;
+            for (StrFix& s : g.fx) {
+                auto it = rename.find(s.s);
+                if (it != rename.end()) s.s = it->second;
+            }
+            if (isTex && rename.count(g.name)) g.name = rename[g.name];
+            if (!names.insert(g.folder + "/" + g.name).second) {
+                std::string base = g.name;
+                for (int k = 2; !names.insert(g.folder + "/" + g.name).second; ++k) g.name = base + "_" + std::to_string(k);
+                for (StrFix& s : g.fx) if (s.s == base) s.s = g.name;
+            }
+            if (g.folder == "Textures(NW4R)") ++total.textures;
+            else if (g.folder == "Palettes(NW4R)") ++total.palettes;
+            else if (g.folder == "AnmChr(NW4R)") ++total.chr0;
+            else if (g.folder == "AnmTexSrt(NW4R)") ++total.srt0;
+            else if (g.folder == "AnmTexPat(NW4R)") ++total.pat0;
+            else if (g.folder == "AnmClr(NW4R)") ++total.clr0;
+            else if (g.folder == "AnmVis(NW4R)") ++total.vis0;
+            else if (g.folder == "AnmShp(NW4R)") ++total.shp0;
+            out.push_back(std::move(g));
+        }
+        total.bones = std::max(total.bones, r.bones);
+        total.objects += r.objects;
+        total.materials += r.materials;
+        total.shaders += r.shaders;
+        total.triangles += r.triangles;
+        total.facepoints += r.facepoints;
+        total.strips += r.strips;
+        total.weldedVertices += r.weldedVertices;
+        total.degenerateRemoved += r.degenerateRemoved;
+        total.duplicateTextures += r.duplicateTextures;
+        total.brightenedStages += r.brightenedStages;
+        total.extraUvLayers += r.extraUvLayers;
+        total.foldedUvs += r.foldedUvs;
+        total.maxStages = std::max(total.maxStages, r.maxStages);
+        for (auto& w : r.warnings) total.warnings.push_back(models[mi].name + ": " + w);
+        ++total.models;  // starts at 0 below
+    }
+    writeFile(path, assembleBrres(out));
+    return total;
 }
 
 }  // namespace fv
