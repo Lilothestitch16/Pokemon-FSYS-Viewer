@@ -37,7 +37,10 @@ static void usage() {
         "  fsysview [file]                         open the GUI (optionally with a file)\n"
         "  fsysview info <file> [-v]               summary (-v: textures, materials, meshes, anims, bones)\n"
         "  fsysview extract <file> <dir>           write decompressed archive entries\n"
-        "  fsysview textures <file> <dir>          export every texture as PNG\n"
+        "  fsysview textures <file> <dir> [--format png|tga|dds|tex0] [--optimize] [--max-size N]\n"
+        "                  [--mips N] [--tex-format auto|CMPR|RGB5A3|I8|...]\n"
+        "                                          export every texture (default PNG; tex0: Brawl TEX0 / PLT0,\n"
+        "                                          the game's data, or re-encoded for Brawl with --optimize)\n"
         "  fsysview export <file> <out.glb|.gltf|.obj|.dae|.fbx|.smd|.pmx> [--entry N] [--anim N --frame F] [--rest-pose]\n"
         "                                          glTF 2.0 (skeleton, skin, materials, textures, animations), OBJ,\n"
         "                                          COLLADA, FBX or PMX (options as for the dae / fbx / pmx commands)\n"
@@ -84,6 +87,7 @@ static void usage() {
         "                                          Uxie, Mesprit, Azelf, Darkrai, Arceus)\n"
         "  fsysview brawl <file> <out.brres> [--entry N] [--name NAME] [--rest-pose] [--no-anims]\n"
         "                  [--bone-prefix TEXT] [--material-prefix TEXT] [--tristrip] [--no-shaders] [--light-scale 1|2|4] [--all-entries | --entries 0,1] [--no-extra-uvs] [--no-uv-fold]\n"
+        "                  [--optimize-textures] [--max-texture-size N] [--texture-mips N] [--texture-format F]\n"
         "                  [--vertex-prefix TEXT] [--normal-prefix TEXT] [--color-prefix TEXT] [--array-prefix TEXT (all three)]\n"
         "                  [--no-chr0] [--no-srt0] [--no-pat0] [--no-clr0] [--no-vis0] [--no-shp0] [--only chr0,srt0,...]\n"
         "                                          convert to Super Smash Bros. Brawl: MDL0 v9 (materials,\n"
@@ -134,6 +138,14 @@ static int pickEntry(const Document& d, int requested) {
     for (size_t i = 0; i < d.models.size(); ++i)
         if (d.models[i].model) return int(i);
     return -1;
+}
+
+static int gxFormatFromName(std::string n) {
+    for (char& c : n) c = char(std::toupper(static_cast<unsigned char>(c)));
+    static const std::pair<const char*, int> names[] = {{"I4", 0}, {"I8", 1}, {"IA4", 2}, {"IA8", 3}, {"RGB565", 4}, {"RGB5A3", 5},
+                                                        {"RGBA8", 6}, {"RGBA32", 6}, {"CMPR", 14}, {"AUTO", -1}};
+    for (auto& [k, v] : names) if (n == k) return v;
+    return std::atoi(n.c_str());
 }
 
 int runCli(const std::vector<std::string>& a) {
@@ -241,11 +253,23 @@ int runCli(const std::vector<std::string>& a) {
         if (cmd == "textures") {
             need(3);
             auto d = Document::open(a[1]);
+            TexFileFormat tf = TexFileFormat::Png;
+            BrresOptions to;
+            for (size_t i = 3; i < a.size(); ++i) {
+                if (a[i] == "--format" && i + 1 < a.size()) tf = texFormatFromName(a[++i]);
+                else if (a[i] == "--optimize") to.optimizeTextures = true;
+                else if (a[i] == "--max-size" && i + 1 < a.size()) to.maxTextureSize = std::atoi(a[++i].c_str());
+                else if (a[i] == "--mips" && i + 1 < a.size()) to.textureMips = std::atoi(a[++i].c_str());
+                else if (a[i] == "--tex-format" && i + 1 < a.size()) to.textureFormat = gxFormatFromName(a[++i]);
+            }
+            if (to.optimizeTextures && tf != TexFileFormat::Tex0) std::printf("  note: --optimize applies to --format tex0\n");
             int total = 0;
             for (size_t i = 0; i < d->models.size(); ++i)
-                if (d->models[i].model)
-                    total += exportTextures(*d->models[i].model, a[2], "e" + std::to_string(i) + "_");
-            std::printf("wrote %d textures to %s\n", total, a[2].c_str());
+                if (d->models[i].model) {
+                    Bytes src = d->entryData(int(i));
+                    total += exportTexturesAs(*d->models[i].model, &src, a[2], tf, "e" + std::to_string(i) + "_", to);
+                }
+            std::printf("wrote %d %s textures to %s\n", total, texFormatExtension(tf) + 1, a[2].c_str());
             return 0;
         }
         if (cmd == "export") {
@@ -388,6 +412,10 @@ int runCli(const std::vector<std::string>& a) {
                 if (a[i] == "--no-extra-uvs") bo.allUvLayers = false;
                 if (a[i] == "--no-uv-fold") bo.foldUvs = false;
                 if (a[i] == "--no-pack-arrays") bo.packArrays = false;
+                if (a[i] == "--optimize-textures") bo.optimizeTextures = true;
+                if (a[i] == "--max-texture-size" && i + 1 < a.size()) bo.maxTextureSize = std::atoi(a[i + 1].c_str());
+                if (a[i] == "--texture-mips" && i + 1 < a.size()) bo.textureMips = std::atoi(a[i + 1].c_str());
+                if (a[i] == "--texture-format" && i + 1 < a.size()) bo.textureFormat = gxFormatFromName(a[i + 1]);
                 if (a[i] == "--light-scale" && i + 1 < a.size()) bo.lightScale = std::atoi(a[i + 1].c_str());
                 if (a[i] == "--material-prefix" && i + 1 < a.size()) bo.materialPrefix = a[i + 1];
                 if (a[i] == "--vertex-prefix" && i + 1 < a.size()) bo.vertexPrefix = a[i + 1];
@@ -429,6 +457,9 @@ int runCli(const std::vector<std::string>& a) {
                         "%d TEX0, %d PLT0, %d CHR0, %d SRT0, %d PAT0, %d CLR0, %d VIS0, %d SHP0\n", a[2].c_str(), r.models, r.bones,
                         r.objects, r.materials, r.maxStages, bo.gameShaders ? "" : ", plain materials", r.textures, r.palettes, r.chr0, r.srt0, r.pat0, r.clr0, r.vis0, r.shp0);
             std::printf("  geometry: %d triangles, %d vertex indices sent%s\n", r.triangles, r.facepoints, bo.triStrip ? (", " + std::to_string(r.strips) + " triangle strips").c_str() : " (triangle lists)");
+            if (r.optimizedTextures || r.texturesKept)
+                std::printf("  textures for Brawl: %d re-encoded (%zu -> %zu bytes), %d already optimal (kept)\n", r.optimizedTextures,
+                            r.textureBytesBefore, r.textureBytesAfter, r.texturesKept);
             if (r.foldedUvs) std::printf("  %d triangle UV ranges moved into 0..1 (repeat / mirror wrapping no longer needed)\n", r.foldedUvs);
             if (r.extraUvLayers) std::printf("  %d extra UV layer array(s) (mesh UV layers no texture reference uses)\n", r.extraUvLayers);
             if (bo.lightScale > 1) std::printf("  lighting x%d on %d lit stage(s) (--light-scale 1 for the game's own levels)\n", bo.lightScale >= 4 ? 4 : 2, r.brightenedStages);

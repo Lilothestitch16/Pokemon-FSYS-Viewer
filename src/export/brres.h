@@ -32,6 +32,13 @@ struct BrresOptions {
     bool tPose = true;           // MDL0 rest pose = T-pose (default); false: the game's rest pose          // MDL0 rest pose = T-pose (bind pose); bind and SRT then agree
     std::string tevTestPath;     // debug: write TEV test vectors (JSON) for validation
     bool skipHidden = true;      // drop meshes on hidden joints (HSD helper boxes)
+    // Optimise textures for Brawl: re-encode each texture at a power-of-two size no larger
+    // than maxTextureSize, in the smallest fitting GX format, with a mip chain.
+    bool optimizeTextures = false;
+    bool mergeDuplicateTextures = true;  // identical images share one TEX0
+    int maxTextureSize = 512;
+    int textureMips = -1;        // -1: as many as the game has, 0: full chain (down to 8 px), N: N levels
+    int textureFormat = -1;      // -1: automatic, else a GX format id (I4 0, I8 1, IA8 3, RGB565 4, RGB5A3 5, RGBA8 6, CMPR 14)
     bool packArrays = true;      // each vertex array value once, separate indices (BrawlBox-safe)
     bool foldUvs = true;         // move each triangle's UVs into 0..1 (exact for repeat / mirror wrapping)
     bool allUvLayers = true;     // also write the mesh UV layers no texture reference uses (UV1, UV2, ...)
@@ -51,7 +58,10 @@ struct BrresReport {
     int models = 1;                  // MDL0s in the file
     int brightenedStages = 0;
     int extraUvLayers = 0;
-    int foldedUvs = 0;               // triangle UV ranges moved into 0..1           // UV arrays written for layers no texture reference uses        // lit stages given the light scale
+    int foldedUvs = 0;
+    int optimizedTextures = 0;
+    int texturesKept = 0;            // optimisation on, but the game's data was already optimal
+    size_t textureBytesBefore = 0, textureBytesAfter = 0;               // triangle UV ranges moved into 0..1           // UV arrays written for layers no texture reference uses        // lit stages given the light scale
     std::vector<std::string> warnings;
 };
 
@@ -65,6 +75,16 @@ struct BrresModel {
     const Bytes* src = nullptr;   // entry data the model was read from
     std::string name;             // MDL0 name
 };
+// Standalone Brawl texture files (.tex0, and .plt0 for paletted textures), as BrawlBox /
+// BrawlCrate export them: the original GX texture data, mip levels and palette, no re-encoding.
+struct Tex0File {
+    std::string name;          // TEX0 / PLT0 name (as in the BRRES export)
+    std::string extension;     // ".tex0" or ".plt0"
+    std::vector<int> images;   // model images with this data
+    Bytes data;
+};
+std::vector<Tex0File> exportTex0Files(const Model& m, const Bytes& entryData, const BrresOptions& opt = {});
+
 BrresReport exportBrresMulti(const std::vector<BrresModel>& models, const std::string& path, const BrresOptions& opt = {});
 
 }  // namespace fv

@@ -156,7 +156,7 @@ The small bound-bone differences are rounding in the reference files' joint chai
 | **VIS0 v3** | Bone visibility: a visibility bone (the bone an object is drawn with) is switched off on frames where the animation collapses it to zero scale. |
 | **SHP0 v3** | Morph (shape) animation. Each morph target is written as an extra vertex and normal array, converted exactly like the base mesh; the blend value becomes per-target weights. |
 
-CLI options: `--entry N`, `--name NAME` (model name), `--bone-prefix TEXT`, `--material-prefix TEXT`, `--vertex-prefix TEXT`, `--normal-prefix TEXT`, `--color-prefix TEXT`, `--array-prefix TEXT` (all three), `--tristrip`, `--no-shaders`, `--light-scale 1|2|4`, `--all-entries`, `--entries 0,1`, `--no-extra-uvs`, `--no-uv-fold`, `--no-pack-arrays`, `--rest-pose`, `--no-anims` (MDL0 + textures only), `--no-chr0`, `--no-srt0`, `--no-pat0`, `--no-clr0`, `--no-vis0`, `--no-shp0`, or `--only chr0,srt0,...`. In the editor, `File > Brawl export contents` has the same switches and the prefix fields.
+CLI options: `--entry N`, `--name NAME` (model name), `--bone-prefix TEXT`, `--material-prefix TEXT`, `--vertex-prefix TEXT`, `--normal-prefix TEXT`, `--color-prefix TEXT`, `--array-prefix TEXT` (all three), `--tristrip`, `--no-shaders`, `--light-scale 1|2|4`, `--all-entries`, `--entries 0,1`, `--no-extra-uvs`, `--no-uv-fold`, `--no-pack-arrays`, `--optimize-textures`, `--max-texture-size N`, `--texture-mips N`, `--texture-format F`, `--rest-pose`, `--no-anims` (MDL0 + textures only), `--no-chr0`, `--no-srt0`, `--no-pat0`, `--no-clr0`, `--no-vis0`, `--no-shp0`, or `--only chr0,srt0,...`. In the editor, `File > Brawl export contents` has the same switches and the prefix fields.
 
 **Vertex arrays for editing in BrawlBox (`--no-pack-arrays` turns it off):** each position, normal, colour and UV array holds every value once, and each facepoint has its own index into each array, as in Nintendo's models. Earlier exports repeated values (one entry per vertex, the same index for every attribute). When BrawlBox v0.77 rebuilds an edited object it chooses 8-bit or 16-bit indices from the number of *distinct* values, so Palkia's fin and gray-plate objects (476 and 294 UVs, but 179 and 237 distinct) were saved with 8-bit UV indices that still pointed past 255: every UV index above 255 lost 256, and those triangles took the UVs of other vertices (found in the edited `StgTenganPalkia.mdl0`: 320 and 56 facepoints, all with UV index = position index - 256). With packed arrays the counts agree and the indices stay valid. Packing changes no corner: positions and every UV of every triangle corner were compared with the unpacked export (0 differences), and the arrays shrink (Palkia's body: 1744 positions to 1084, UVs to 916).
 
@@ -311,6 +311,27 @@ With `--fx-per-material` it is `Obj = none` followed by one `Obj[n] = out_fx\<ma
 MME loads it automatically when it has the model's name and sits next to it. It can also be loaded from MME's effect-assignment dialog.
 
 Checked with `tools/pmx_check.py`, which parses every section to the last byte and checks indices, weights, face counts, parents and morphs. Its positions match the OBJ export (mirrored) to within 0.00008 units, and the Battle Revolution triangles are 100% clockwise-front. Every generated `.fx` (94 per-material files across the samples, and the whole-model files of the fifteen models) compiles in `tools/fx_check.py`, which uses glslang's HLSL front end after stripping the effect-framework syntax. No Windows or Direct3D compiler was available to run fxc, and the files have not been loaded in MikuMikuDance itself.
+
+## Texture files (PNG, TGA, DDS, TEX0)
+
+**File > Texture export format** picks the format for **File > Export all textures...**; the texture inspector has the same choice next to its **Export...** button. On the command line: `fsysview textures <file> <dir> [--format png|tga|dds|tex0] [--optimize] [--max-size N] [--mips N] [--tex-format F]`.
+
+| Format | Contents |
+|---|---|
+| PNG | decoded RGBA |
+| TGA | 32-bit uncompressed BGRA with alpha, top-left origin |
+| DDS | uncompressed A8R8G8B8, with as many mip levels as the game texture (box-filtered) |
+| TEX0 | Brawl texture file as BrawlBox / BrawlCrate export and import it (`.tex0`, with a `.plt0` for C4 / C8 palettes): the game's own GX data, format, mip levels and palette, byte for byte; one file per texture |
+
+Checked: every TGA and DDS opens in Pillow with the same pixels as the PNG; every TEX0 (and PLT0) decodes to exactly the PNG's pixels, with a valid header (version 1, its own name string, data length matching format, size and mips).
+
+**Optimize textures for Brawl** (in the same menu and in **File > Brawl export contents**; `--optimize` for `.tex0` files, `--optimize-textures` for the BRRES export) re-encodes TEX0s for Brawl:
+- **Size:** the nearest power of two, at most **Max size** (128 / 256 / 512 / 1024, default 512; `--max-size` / `--max-texture-size`).
+- **Format** (`Auto`, or forced with the Format box / `--tex-format` / `--texture-format`, e.g. `CMPR`): grey textures whose alpha is their intensity get I4 when every level is one of I4's 16, otherwise I8; grey with other alpha gets IA8; colour that is opaque or has only on/off alpha gets CMPR; colour with soft alpha gets RGB5A3.
+- **Mipmaps:** as many as the game texture (default; `--mips -1`), none (`1`), or a full chain down to 8 pixels (`0`).
+- A texture that is already at that size and mip count in a format with no more bits per pixel than the choice (CMPR, C4, I4 ...) keeps the game's data instead of being encoded a second time.
+
+On the samples: Ho-Oh 1 texture re-encoded (its 128x20 RGB565 strip becomes 128x16 CMPR, 5120 to 1024 bytes) and 18 kept; Lugia 4 re-encoded (14942 to 4864 bytes); Palkia's six textures are kept, or with 256 px and full mip chains 176128 to 103680 bytes. All the BRRES files pass `tools/brres_check.py`.
 
 ## Importing models (SMD, DAE, FBX, glTF, GLB, PMX)
 

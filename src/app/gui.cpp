@@ -235,7 +235,8 @@ struct App {
         return mm->name;
     }   // show the bind (T) pose (default when the model has one)
     BrresOptions brawlOpt;  // which Brawl animation files to write
-    bool brawlAllEntries = false;  // every model entry (normal + shiny) in one BRRES
+    bool brawlAllEntries = false;
+    int texExportFormat = 0;  // 0 PNG, 1 TGA, 2 DDS, 3 TEX0 (TexFileFormat order)  // every model entry (normal + shiny) in one BRRES
     char bonePrefixBuf[64] = "", matPrefixBuf[64] = "", vtxPrefixBuf[64] = "", nrmPrefixBuf[64] = "", clrPrefixBuf[64] = "";
     float frame = 0;
     bool playing = true, loop = true;
@@ -642,6 +643,8 @@ struct App {
                 ImGui::MenuItem("Game shaders (decompiled TEV)", nullptr, &brawlOpt.gameShaders);
                 ImGui::MenuItem("All UV layers (also those no texture uses)", nullptr, &brawlOpt.allUvLayers);
                 ImGui::MenuItem("Fold UVs into 0-1 (safe to edit in BrawlBox)", nullptr, &brawlOpt.foldUvs);
+                ImGui::Separator();
+                textureOptimizeUi();
                 ImGui::TextUnformatted("Lighting brightness");
                 ImGui::SameLine();
                 for (int k : {1, 2, 4}) {
@@ -704,6 +707,16 @@ struct App {
                 dlg.show("Export Valve SMD", true, DP_SMD, fs::path(doc->path).parent_path().string(), exportName() + ".smd", ".smd");
             if (ImGui::MenuItem("Export MikuMikuDance PMX + MME shaders (.pmx)...", nullptr, false, hm))
                 dlg.show("Export MikuMikuDance PMX", true, DP_PMX, fs::path(doc->path).parent_path().string(), exportName() + ".pmx", ".pmx");
+            if (ImGui::BeginMenu("Texture export format", hm)) {
+                ImGui::PushItemFlag(ImGuiItemFlags_AutoClosePopups, false);
+                const char* names[] = {"PNG", "TGA (32-bit)", "DDS (uncompressed, game mip count)", "TEX0 (Brawl, + PLT0 for palettes)"};
+                for (int k = 0; k < 4; ++k)
+                    if (ImGui::MenuItem(names[k], nullptr, texExportFormat == k, !(k == 3 && doc->imported))) texExportFormat = k;
+                ImGui::Separator();
+                textureOptimizeUi();
+                ImGui::PopItemFlag();
+                ImGui::EndMenu();
+            }
             if (ImGui::MenuItem("Export all textures...", nullptr, false, hm))
                 dlg.show("Export textures into folder (type a folder name)", true, DP_TEXDIR, fs::path(doc->path).parent_path().string(), model()->name + "_textures", "");
             ImGui::Separator();
@@ -1138,6 +1151,40 @@ struct App {
         }
     }
 
+    // TEX0 encoding options (used by the Brawl export, .tex0 texture files and the inspector)
+    void textureOptimizeUi() {
+        ImGui::MenuItem("Optimize textures for Brawl (re-encode TEX0)", nullptr, &brawlOpt.optimizeTextures);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Power-of-two size up to the limit, the smallest GX format that keeps the image\n"
+                              "(grey: I4 / I8 / IA8, colour with no or 1-bit alpha: CMPR, soft alpha: RGB5A3)\n"
+                              "and the chosen mip levels. Textures that are already that small keep the game's data.");
+        if (!brawlOpt.optimizeTextures) return;
+        ImGui::Indent();
+        ImGui::TextUnformatted("Max size");
+        for (int sz : {128, 256, 512, 1024}) {
+            ImGui::SameLine();
+            char l[16];
+            std::snprintf(l, sizeof l, "%d##ms", sz);
+            if (ImGui::RadioButton(l, brawlOpt.maxTextureSize == sz)) brawlOpt.maxTextureSize = sz;
+        }
+        ImGui::TextUnformatted("Mipmaps ");
+        ImGui::SameLine();
+        if (ImGui::RadioButton("as game", brawlOpt.textureMips == -1)) brawlOpt.textureMips = -1;
+        ImGui::SameLine();
+        if (ImGui::RadioButton("none", brawlOpt.textureMips == 1)) brawlOpt.textureMips = 1;
+        ImGui::SameLine();
+        if (ImGui::RadioButton("full chain", brawlOpt.textureMips == 0)) brawlOpt.textureMips = 0;
+        static const std::pair<const char*, int> fmts[] = {{"Auto", -1}, {"CMPR", 14}, {"RGB5A3", 5}, {"RGB565", 4}, {"RGBA8", 6}, {"I8", 1}, {"IA8", 3}, {"I4", 0}};
+        const char* cur = "Auto";
+        for (auto& [n, v] : fmts) if (v == brawlOpt.textureFormat) cur = n;
+        ImGui::SetNextItemWidth(120);
+        if (ImGui::BeginCombo("Format##texopt", cur)) {
+            for (auto& [n, v] : fmts) if (ImGui::Selectable(n, v == brawlOpt.textureFormat)) brawlOpt.textureFormat = v;
+            ImGui::EndCombo();
+        }
+        ImGui::Unindent();
+    }
+
     void inspectTexture(Model* m) {
         const Image& im = m->images[selIdx];
         ImGui::Text("%s", im.name.c_str());
@@ -1145,7 +1192,14 @@ struct App {
                     gx::isPaletted(im.format) ? "  palette " : "", gx::isPaletted(im.format) && im.palFormat >= 0 ? gx::tlutFmtName(im.palFormat) : "",
                     im.mipLevels);
         ImGui::Text("Data @0x%zX (%zu bytes)", im.dataOffset, im.dataCapacity);
-        if (ImGui::Button("Export PNG...")) dlg.show("Export texture", true, DP_EXPORT_TEX, fs::path(doc->path).parent_path().string(), im.name + ".png", ".png");
+        static const char* exts[] = {".png", ".tga", ".dds", ".tex0"};
+        ImGui::SetNextItemWidth(70);
+        ImGui::Combo("##texfmt", &texExportFormat, "PNG\0TGA\0DDS\0TEX0 (Brawl)\0");
+        ImGui::SameLine();
+        if (ImGui::Button("Export...")) {
+            const char* e = exts[std::clamp(texExportFormat, 0, 3)];
+            dlg.show("Export texture", true, DP_EXPORT_TEX, fs::path(doc->path).parent_path().string(), im.name + e, e);
+        }
         ImGui::SameLine();
         if (!doc->imported && ImGui::Button("Replace from image...")) dlg.show("Replace texture (PNG/TGA/BMP/JPG)", false, DP_IMPORT_TEX, fs::path(doc->path).parent_path().string(), "", ".png .tga .bmp .jpg .jpeg");
         if (gx::isPaletted(im.format)) ImGui::Checkbox("Keep existing palette on replace", &keepPalette);
@@ -1482,10 +1536,17 @@ struct App {
                     setStatus(buf);
                     break;
                 }
-                case DP_TEXDIR: setStatus("Wrote " + std::to_string(exportTextures(*m, p)) + " textures to " + p); break;
+                case DP_TEXDIR: {
+                    TexFileFormat tf = TexFileFormat(std::clamp(texExportFormat, 0, 3));
+                    Bytes src = doc->imported ? Bytes() : doc->entryData(entry);
+                    int n = exportTexturesAs(*m, doc->imported ? nullptr : &src, p, tf, "", brawlOpt);
+                    setStatus("Wrote " + std::to_string(n) + std::string(" ") + (texFormatExtension(tf) + 1) + " textures to " + p);
+                    break;
+                }
                 case DP_EXPORT_TEX: {
-                    const Image& im = m->images[selIdx];
-                    if (writePng(p, im.rgba, im.width, im.height)) setStatus("Wrote " + p);
+                    Bytes src = doc->imported ? Bytes() : doc->entryData(entry);
+                    if (exportTextureFile(*m, doc->imported ? nullptr : &src, selIdx, p, brawlOpt)) setStatus("Wrote " + p);
+                    else setStatus("Could not write " + p);
                     break;
                 }
                 case DP_IMPORT_TEX: {

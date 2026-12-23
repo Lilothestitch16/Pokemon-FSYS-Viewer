@@ -1,4 +1,5 @@
 #include "exporters.h"
+#include "export/brres.h"
 
 #include <cctype>
 #include <cfloat>
@@ -32,6 +33,66 @@ int exportTextures(const Model& m, const std::string& dir, const std::string& pr
         if (writePng((fs::path(dir) / (prefix + safeName(im.name) + ".png")).string(), im.rgba, im.width, im.height)) ++n;
     }
     return n;
+}
+
+TexFileFormat texFormatFromName(const std::string& n) {
+    std::string e = n;
+    size_t dot = e.find_last_of('.');
+    if (dot != std::string::npos) e = e.substr(dot + 1);
+    for (char& c : e) c = char(std::tolower(static_cast<unsigned char>(c)));
+    if (e == "tga") return TexFileFormat::Tga;
+    if (e == "dds") return TexFileFormat::Dds;
+    if (e == "tex0" || e == "brawl") return TexFileFormat::Tex0;
+    return TexFileFormat::Png;
+}
+
+const char* texFormatExtension(TexFileFormat f) {
+    switch (f) {
+        case TexFileFormat::Tga: return ".tga";
+        case TexFileFormat::Dds: return ".dds";
+        case TexFileFormat::Tex0: return ".tex0";
+        default: return ".png";
+    }
+}
+
+static bool writeDecoded(const Image& im, const std::string& path, TexFileFormat f) {
+    if (im.rgba.empty()) return false;
+    switch (f) {
+        case TexFileFormat::Tga: return writeTga(path, im.rgba, im.width, im.height);
+        case TexFileFormat::Dds: return writeDds(path, im.rgba, im.width, im.height, std::max(1, im.mipLevels));
+        default: return writePng(path, im.rgba, im.width, im.height);
+    }
+}
+
+int exportTexturesAs(const Model& m, const Bytes* src, const std::string& dir, TexFileFormat f, const std::string& prefix,
+                     const BrresOptions& tex0) {
+    fs::create_directories(dir);
+    int n = 0;
+    if (f == TexFileFormat::Tex0) {
+        if (!src) throw FormatError("TEX0 export needs the archive entry the model came from");
+        for (const Tex0File& t : exportTex0Files(m, *src, tex0)) {
+            writeFile((fs::path(dir) / (prefix + t.name + t.extension)).string(), t.data);
+            n += t.extension == ".tex0";
+        }
+        return n;
+    }
+    for (const Image& im : m.images)
+        if (writeDecoded(im, (fs::path(dir) / (prefix + safeName(im.name) + texFormatExtension(f))).string(), f)) ++n;
+    return n;
+}
+
+bool exportTextureFile(const Model& m, const Bytes* src, int image, const std::string& path, const BrresOptions& tex0) {
+    if (image < 0 || size_t(image) >= m.images.size()) return false;
+    TexFileFormat f = texFormatFromName(path);
+    if (f != TexFileFormat::Tex0) return writeDecoded(m.images[size_t(image)], path, f);
+    if (!src) throw FormatError("TEX0 export needs the archive entry the model came from");
+    fs::path p(path);
+    for (const Tex0File& t : exportTex0Files(m, *src, tex0)) {
+        if (std::find(t.images.begin(), t.images.end(), image) == t.images.end()) continue;
+        fs::path out = t.extension == ".tex0" ? p : fs::path(p).replace_extension(".plt0");
+        writeFile(out.string(), t.data);
+    }
+    return fs::exists(p);
 }
 
 void exportObj(const Model& m, const std::string& objPath, const Animation* anim, float frame, bool tpose) {

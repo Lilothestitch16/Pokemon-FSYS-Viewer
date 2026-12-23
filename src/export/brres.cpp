@@ -555,6 +555,74 @@ Vec4 evalProgram(const tev::Program& p, const Material* mat, const EvalIn& in, c
 }
 
 // ========================================================================
+// Texture optimisation for Brawl: power-of-two size within the limit, the smallest
+// GX format that keeps the image (grey -> I4 / I8 / IA8, colour with no or 1-bit
+// alpha -> CMPR, colour with soft alpha -> RGB5A3), and a full mip chain.
+struct TexOptimized { Bytes data; int format = 0, width = 0, height = 0, levels = 1; };
+
+static int pow2Near(int v, int maxSize) {
+    int p = 1;
+    while (p * 2 <= v) p *= 2;
+    if (p < v && v - p > p * 2 - v) p *= 2;  // nearer power of two
+    return std::clamp(p, 4, std::max(4, maxSize));
+}
+
+static int bitsPerPixel(int f) {
+    switch (f) {
+        case gx::I4: case gx::C4: case gx::CMPR: return 4;
+        case gx::I8: case gx::IA4: case gx::C8: return 8;
+        case gx::RGBA8: return 32;
+        default: return 16;
+    }
+}
+
+// Size, format and mip count the optimiser picks, without encoding.
+TexOptimized planTexture(const std::vector<uint8_t>& rgba, int w, int h, int gameLevels, const BrresOptions& opt, std::vector<uint8_t>* resized) {
+    TexOptimized r;
+    int maxSize = std::max(8, opt.maxTextureSize);
+    r.width = pow2Near(w, maxSize);
+    r.height = pow2Near(h, maxSize);
+    std::vector<uint8_t> img = (r.width == w && r.height == h) ? rgba : gx::resize(rgba, w, h, r.width, r.height);
+    bool grey = true, opaque = true, binaryAlpha = true, i4Exact = true, alphaIsI = true;
+    for (size_t i = 0; i + 3 < img.size(); i += 4) {
+        int R = img[i], G = img[i + 1], B = img[i + 2], A = img[i + 3];
+        if (std::abs(R - G) > 2 || std::abs(G - B) > 2 || std::abs(R - B) > 2) grey = false;
+        if (A != 255) opaque = false;
+        if (A != 0 && A != 255) binaryAlpha = false;
+        if (R % 17) i4Exact = false;  // I4 holds 16 grey levels: 0, 17, 34, ... 255
+        if (std::abs(A - R) > 2) alphaIsI = false;  // I4 / I8 give alpha = intensity
+    }
+    bool fitsI4 = i4Exact;
+    if (grey && (opaque || alphaIsI)) r.format = fitsI4 ? gx::I4 : gx::I8;
+    else if (grey) r.format = gx::IA8;
+    else if (opaque || binaryAlpha) r.format = gx::CMPR;
+    else r.format = gx::RGB5A3;
+    if (opt.textureFormat >= 0) r.format = opt.textureFormat;  // forced
+    // mip levels: the requested count (0 = full chain down to 8 px, -1 = as in the game)
+    int want = opt.textureMips < 0 ? gameLevels : opt.textureMips;
+    int maxLevels = 1;
+    for (int a = r.width, b = r.height; std::min(a, b) > 8; a /= 2, b /= 2) ++maxLevels;
+    r.levels = want == 0 ? maxLevels : std::clamp(want, 1, maxLevels);
+    if (resized) *resized = std::move(img);
+    return r;
+}
+
+TexOptimized optimizeTexture(const std::vector<uint8_t>& rgba, int w, int h, int gameLevels, const BrresOptions& opt) {
+    std::vector<uint8_t> img;
+    TexOptimized r = planTexture(rgba, w, h, gameLevels, opt, &img);
+    int cw = r.width, ch = r.height;
+    for (int l = 0; l < r.levels; ++l) {
+        Bytes lv = gx::encode(r.format, img, cw, ch);
+        r.data.insert(r.data.end(), lv.begin(), lv.end());
+        if (l + 1 < r.levels) {
+            img = gx::halfSize(img, cw, ch);
+            cw = std::max(1, cw / 2); ch = std::max(1, ch / 2);
+        }
+    }
+    return r;
+}
+
+// ========================================================================
 // One subfile (MDL0, TEX0, CHR0, ...) cut out of a finished BRRES, with its
 // name strings still unresolved, so several exports can be put in one file.
 struct SubFile {
@@ -565,6 +633,7 @@ struct SubFile {
 struct Parts {
     std::string modelName;
     std::vector<SubFile> files;
+    std::map<std::string, std::vector<int>> texImages;  // TEX0 name -> model images it holds
 };
 
 BrresReport exportBrresImpl(const Model& m, const Bytes& src, const std::string& path, const BrresOptions& opt, Parts* parts);
@@ -602,7 +671,14 @@ BrresReport exportBrresImpl(const Model& m, const Bytes& src, const std::string&
     if (noBones) { nb = 1; boneNames = {bonePrefix + "TopN"}; }
 
     // ---------------------------------------------------------- textures
-    struct OutTex { std::string name; int image; bool palette; };
+    struct OutTex {
+        std::string name;
+        int image;
+        bool palette;
+        // optimised (re-encoded) texture; empty data: the game's own data is written
+        Bytes data;
+        int format = 0, width = 0, height = 0, levels = 1;
+    };
     std::vector<OutTex> texs;
     std::map<int, int> imageTex;
     {
@@ -632,12 +708,39 @@ BrresReport exportBrresImpl(const Model& m, const Bytes& src, const std::string&
                 if (inRange(src, im.palOffset, pb)) key.append(reinterpret_cast<const char*>(src.data() + im.palOffset), pb);
             }
             auto it = byContent.find(key);
-            if (it != byContent.end()) { imageTex[int(i)] = it->second; ++rep.duplicateTextures; continue; }
+            if (opt.mergeDuplicateTextures && it != byContent.end()) { imageTex[int(i)] = it->second; ++rep.duplicateTextures; continue; }
             byContent[key] = int(texs.size());
             imageTex[int(i)] = int(texs.size());
             texs.push_back({uniqueName(used, sanitize(im.name, "tex")), int(i), pal});
         }
     }
+    if (opt.optimizeTextures)
+        for (OutTex& t : texs) {
+            const Image& im = m.images[size_t(t.image)];
+            if (im.rgba.empty()) continue;
+            // Already as small as the optimiser would make it (same size and mips, no more
+            // bits per pixel than its choice, e.g. CMPR or C4): keep the game's data, so
+            // nothing is lost to a second lossy encode.
+            TexOptimized plan = planTexture(im.rgba, im.width, im.height, std::max(1, im.mipLevels), opt, nullptr);
+            if (opt.textureFormat < 0 && plan.width == im.width && plan.height == im.height && plan.levels == std::max(1, im.mipLevels) &&
+                bitsPerPixel(im.format) <= bitsPerPixel(plan.format)) {
+                ++rep.texturesKept;
+                continue;
+            }
+            TexOptimized o = optimizeTexture(im.rgba, im.width, im.height, std::max(1, im.mipLevels), opt);
+            t.data = std::move(o.data);
+            t.format = o.format; t.width = o.width; t.height = o.height; t.levels = o.levels;
+            t.palette = false;
+            size_t before = 0;
+            {
+                int w = im.width, h = im.height;
+                for (int l = 0; l < std::max(1, im.mipLevels); ++l) { before += gx::imageSize(im.format, w, h); w = std::max(1, w / 2); h = std::max(1, h / 2); }
+                if (gx::isPaletted(im.format)) before += size_t(im.palCount) * 2;
+            }
+            rep.textureBytesBefore += before;
+            rep.textureBytesAfter += t.data.size();
+            ++rep.optimizedTextures;
+        }
 
     // ---------------------------------------------------------- materials
     std::vector<OutMaterial> mats;
@@ -2093,6 +2196,19 @@ BrresReport exportBrresImpl(const Model& m, const Bytes& src, const std::string&
         size_t at = b.pos();
         setData(b, folderGroup["Textures(NW4R)"], ti, at);
         ++sections;
+        if (!t.data.empty()) {
+            b.tag("TEX0"); b.u32(uint32_t(0x40 + t.data.size())); b.u32(1); b.i32(-int32_t(at));
+            b.u32(0x40);
+            fx.push_back({b.pos(), at, t.name}); b.u32(0);
+            b.u32(0);
+            b.u16(uint32_t(t.width)); b.u16(uint32_t(t.height));
+            b.u32(uint32_t(t.format)); b.u32(uint32_t(t.levels)); b.f32(0); b.f32(float(t.levels - 1));
+            b.u32(0);
+            while (b.pos() < at + 0x40) b.u8(0);
+            b.d.insert(b.d.end(), t.data.begin(), t.data.end());
+            ++rep.textures;
+            continue;
+        }
         size_t dataLen = 0;
         int levels = 0, w = im.width, h = im.height;
         for (; levels < im.mipLevels; ++levels) {
@@ -2515,6 +2631,7 @@ BrresReport exportBrresImpl(const Model& m, const Bytes& src, const std::string&
 
     if (parts) {
         parts->modelName = modelName;
+        for (auto& [img, ti] : imageTex) parts->texImages[texs[size_t(ti)].name].push_back(img);
         for (const std::string& fn : folders) {
             const Group& g = folderGroup[fn];
             for (size_t i = 0; i < g.names.size(); ++i) {
@@ -2611,6 +2728,43 @@ Bytes assembleBrres(const std::vector<SubFile>& files) {
 
 }  // namespace
 
+std::vector<Tex0File> exportTex0Files(const Model& m, const Bytes& src, const BrresOptions& opt) {
+    Parts P;
+    BrresOptions o = opt;
+    o.chr0 = o.srt0 = o.clr0 = o.vis0 = o.shp0 = o.texturePatterns = false;
+    o.mergeDuplicateTextures = false;  // one file per image
+    exportBrresImpl(m, src, "", o, &P);
+    std::vector<Tex0File> out;
+    for (const SubFile& f : P.files) {
+        bool tex = f.folder == "Textures(NW4R)", pal = f.folder == "Palettes(NW4R)";
+        if (!tex && !pal) continue;
+        // A standalone NW4R subfile as BrawlBox / BrawlCrate export and import it: the
+        // subfile (offset to the BRRES header 0), then its own string table (u32 length,
+        // text, NUL, padded to 4) that the name offsets point into.
+        Buf b;
+        b.d = f.data;
+        b.put32(0x0C, 0);
+        b.align(4);
+        std::map<std::string, size_t> at;
+        for (const StrFix& x : f.fx)
+            if (!at.count(x.s)) {
+                b.u32(uint32_t(x.s.size()));
+                at[x.s] = b.pos();
+                for (char c : x.s) b.u8(uint8_t(c));
+                b.u8(0);
+                b.align(4);
+            }
+        for (const StrFix& x : f.fx) b.put32(x.pos, uint32_t(int32_t(at[x.s]) - int32_t(x.base)));
+        Tex0File t;
+        t.name = f.name;
+        t.extension = tex ? ".tex0" : ".plt0";
+        t.images = P.texImages.count(f.name) ? P.texImages[f.name] : std::vector<int>();
+        t.data = std::move(b.d);
+        out.push_back(std::move(t));
+    }
+    return out;
+}
+
 BrresReport exportBrresMulti(const std::vector<BrresModel>& models, const std::string& path, const BrresOptions& opt) {
     if (models.empty()) throw std::runtime_error("no models to export");
     BrresReport total;
@@ -2696,6 +2850,10 @@ BrresReport exportBrresMulti(const std::vector<BrresModel>& models, const std::s
         total.brightenedStages += r.brightenedStages;
         total.extraUvLayers += r.extraUvLayers;
         total.foldedUvs += r.foldedUvs;
+        total.optimizedTextures += r.optimizedTextures;
+        total.texturesKept += r.texturesKept;
+        total.textureBytesBefore += r.textureBytesBefore;
+        total.textureBytesAfter += r.textureBytesAfter;
         total.maxStages = std::max(total.maxStages, r.maxStages);
         for (auto& w : r.warnings) total.warnings.push_back(models[mi].name + ": " + w);
         ++total.models;  // starts at 0 below
